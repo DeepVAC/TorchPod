@@ -1,0 +1,65 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+if [[ "${PROTOCOL,,}" != "wayland" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, skip kcminit."
+    exec sleep infinity
+fi
+
+s6-svwait /run/service/sessionbus
+s6-svwait /run/service/kde
+
+# kde 服务会写 kwin.ready：只有 KWin 真正注册到 session bus 后才放行。
+# 仅靠 wayland socket 判断不够——DRM 后端在容器里可能建了 socket 却没完成初始化，
+# kcminit_startup 会一直等它，永远不退出。
+kwin_ready_flag="${XDG_RUNTIME_DIR}/kwin.ready"
+for _ in $(seq 1 90); do
+    [[ -f "${kwin_ready_flag}" ]] && break
+    sleep 1
+done
+if [[ ! -f "${kwin_ready_flag}" ]]; then
+    echo "GEMFIELD ERROR: KWin did not become ready (${kwin_ready_flag} missing)."
+    exit 1
+fi
+
+wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+for _ in $(seq 1 30); do
+    [[ -S "${wayland_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${wayland_socket}" ]]; then
+    echo "GEMFIELD ERROR: wayland socket ${wayland_socket} is not ready."
+    exit 1
+fi
+
+# XWayland 的 DISPLAY（kde 服务探测后写入），存在就带上，kcminit 的部分模块要用 X11
+if [[ -f "${XDG_RUNTIME_DIR}/display" ]]; then
+    # shellcheck disable=SC1091
+    . "${XDG_RUNTIME_DIR}/display"
+fi
+
+echo "GEMFIELD: start kcminit..."
+# kcminit_startup 是 fork 型：注册 org.kde.kcminit 到 bus 后父进程即退出，
+# 之后由 D-Bus 按需拉起。这里占住服务位，供下游 s6-svwait 排序用。
+# 跑完后写 ready 标记，供 plasmashell/kded6 判断 kcminit_startup 真正完成。
+#
+# 注意：不能无限等它——它一旦卡住（历史问题：KWin 半死时永远等不到），
+# ready 标记就永不生成，plasmashell/kded6/krdp 会全部跟着无限重启。
+# 这里给它一个上限，超时就告警并放行，不让整条链路死锁。
+ready_flag="${XDG_RUNTIME_DIR}/kcminit.ready"
+rm -f "${ready_flag}"
+s6-setuidgid "$TORCHPOD_USER" /usr/bin/kcminit_startup &
+kcminit_pid=$!
+for _ in $(seq 1 "${KCMINIT_TIMEOUT:-90}"); do
+    kill -0 "${kcminit_pid}" 2>/dev/null || break
+    sleep 1
+done
+if kill -0 "${kcminit_pid}" 2>/dev/null; then
+    echo "GEMFIELD WARN: kcminit_startup still running after ${KCMINIT_TIMEOUT:-90}s, continue anyway."
+else
+    wait "${kcminit_pid}" 2>/dev/null || true
+fi
+touch "${ready_flag}"
+exec sleep infinity

@@ -1,0 +1,178 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+if [[ "${PROTOCOL,,}" != "wayland" ]]; then
+    # x11 路线由 xrdp-sesman 按需拉起 Xorg + startplasma-x11，
+    # 不需要常驻的 KWin Wayland 合成器。
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, skip KWin Wayland."
+    exec sleep infinity
+fi
+
+export XDG_SESSION_TYPE=wayland
+s6-svwait /run/service/sessionbus
+
+# s6-svwait 只保证 sessionbus 的 run 脚本已起，不保证 socket 已建好。
+# KWin 起来就连 bus，抢跑会连不上；等 socket 真正出现再拉起。
+bus_socket="${XDG_RUNTIME_DIR}/bus"
+for _ in $(seq 1 30); do
+    [[ -S "${bus_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${bus_socket}" ]]; then
+    echo "GEMFIELD ERROR: session bus socket ${bus_socket} is not ready."
+    exit 1
+fi
+
+# 让 D-Bus 按需激活的服务（xdg-desktop-portal、kded 的各模块等）拿到与本会话
+# 一致的环境变量，否则它们会缺 WAYLAND_DISPLAY / DISPLAY 而启动失败或超时。
+s6-setuidgid "$TORCHPOD_USER" dbus-update-activation-environment --all >/dev/null 2>&1 || true
+
+# KWin 的 screencast 插件（提供 zkde_screencast_unstable_v1）在加载时会连 PipeWire，
+# 连不上就只报一句 "kwin_screencast: PipeWire remote error: connection error"，
+# 之后既不重试也不注册接口。kRDP 的 --plasma/--virtual-monitor 依赖该接口，
+# 拿不到对象时 libKRdp 不判空，直接 wl_proxy_get_version(NULL) 段错误。
+# 所以必须保证 KWin 启动时 PipeWire socket 已经建好。
+pipewire_socket="${XDG_RUNTIME_DIR}/pipewire-0"
+for _ in $(seq 1 "${PIPEWIRE_WAIT_TIMEOUT:-30}"); do
+    [[ -S "${pipewire_socket}" ]] && break
+    sleep 1
+done
+if [[ -S "${pipewire_socket}" ]]; then
+    echo "GEMFIELD: PipeWire is ready (${pipewire_socket})."
+else
+    # 不退出：没有 PipeWire 只是没有 screencast（kRDP 用不了），
+    # 桌面本身仍应正常起来。
+    echo "GEMFIELD WARN: PipeWire socket ${pipewire_socket} not ready; screencast (kRDP) will be unavailable."
+fi
+
+wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+kwin_ready_flag="${XDG_RUNTIME_DIR}/kwin.ready"
+rm -f "${kwin_ready_flag}"
+
+# 渲染后端选择，KWIN_RENDER 可覆盖：
+#   auto    （默认）有 GPU 渲染节点就先试 DRM，起不来自动回退虚拟帧缓冲
+#   drm     强制走 DRM（不回退）
+#   virtual 强制虚拟帧缓冲
+#
+# 判据用 /dev/dri/renderD* 而不是 /dev/dri 目录本身：QEMU/VPS 的
+# simple-framebuffer 只给一个 card0、没有渲染节点，KWin 用不了它。
+render_mode="${KWIN_RENDER:-auto}"
+if [[ "${render_mode}" == "auto" ]]; then
+    if compgen -G "/dev/dri/renderD*" > /dev/null; then
+        render_mode="drm"
+    else
+        render_mode="virtual"
+    fi
+fi
+
+# XWayland：容器里跑 X11 程序（GTK portal、部分输入法/工具）需要它。
+# 默认关闭：KWin 的 --xwayland 是按需懒启动的，没有 X11 客户端时不会有
+# DISPLAY，要像 webtop 那样「随时可用」得自己预启动 Xwayland 并通过
+# --xwayland-fd 传进去。桌面本身不依赖它，所以默认不开。
+# 需要时设 KWIN_XWAYLAND=true 打开。
+xwayland_args=()
+if [[ "${KWIN_XWAYLAND:-false}" == "true" ]]; then
+    xwayland_args+=(--xwayland)
+fi
+
+kwin_pid=""
+kwin_mode=""
+
+start_kwin() {
+    local mode="$1"
+    kwin_mode="${mode}"
+    # 清掉上一轮可能残留的 socket / lock，否则 KWin 会直接退出
+    rm -f "${wayland_socket}" "${wayland_socket}.lock"
+    if [[ "${mode}" == "virtual" ]]; then
+        # --virtual 让 KWin 渲染到虚拟帧缓冲，无需 GPU/DRM 即可在 headless 容器内跑
+        echo "GEMFIELD: start KWin Wayland (virtual framebuffer)"
+        s6-setuidgid "$TORCHPOD_USER" /usr/bin/kwin_wayland --virtual \
+            --width "$SCR_WIDTH" --height "$SCR_HEIGHT" \
+            ${xwayland_args[@]+"${xwayland_args[@]}"} &
+    else
+        echo "GEMFIELD: start KWin Wayland (DRM, $(ls /dev/dri/renderD* 2>/dev/null | tr '\n' ' '))"
+        s6-setuidgid "$TORCHPOD_USER" /usr/bin/kwin_wayland \
+            --width "$SCR_WIDTH" --height "$SCR_HEIGHT" \
+            ${xwayland_args[@]+"${xwayland_args[@]}"} &
+    fi
+    kwin_pid=$!
+}
+
+# KWin 是否「真正可用」：进程活着 + wayland socket 建好 + org.kde.KWin 注册到 session bus。
+#
+# 只看进程存活是不够的：DRM 后端在容器里经常出现「socket 建好了，但合成器没完成
+# 初始化」的情况——KWin 永远不注册 org.kde.KWin，kcminit_startup 会一直等它，
+# kcminit.ready 永不生成，plasmashell / kded6 / krdp 全卡在等待里无限重启。
+kwin_ready() {
+    local timeout="${KWIN_READY_TIMEOUT:-30}"
+    local i
+    for ((i = 0; i < timeout; i++)); do
+        if ! kill -0 "${kwin_pid}" 2>/dev/null; then
+            echo "GEMFIELD: KWin (${kwin_pid}) exited early."
+            return 1
+        fi
+        if [[ -S "${wayland_socket}" ]]; then
+            if s6-setuidgid "$TORCHPOD_USER" dbus-send --session --print-reply \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null \
+                | grep -q "boolean true"; then
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+start_kwin "${render_mode}"
+if ! kwin_ready; then
+    if [[ "${render_mode}" != "virtual" && "${KWIN_FALLBACK:-true}" == "true" ]]; then
+        echo "GEMFIELD WARN: KWin (${render_mode}) did not become ready in ${KWIN_READY_TIMEOUT:-30}s, fallback to virtual framebuffer."
+        kill "${kwin_pid}" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            kill -0 "${kwin_pid}" 2>/dev/null || break
+            sleep 1
+        done
+        kill -9 "${kwin_pid}" 2>/dev/null || true
+        wait "${kwin_pid}" 2>/dev/null || true
+        start_kwin virtual
+        if ! kwin_ready; then
+            echo "GEMFIELD ERROR: KWin (virtual) did not become ready either."
+            exit 1
+        fi
+    else
+        echo "GEMFIELD ERROR: KWin (${render_mode}) did not become ready."
+        exit 1
+    fi
+fi
+
+# 下游服务（kcminit / plasmashell / kded6 / krdp）以此为准，
+# 只有 KWin 真正注册到 session bus 后才放行，避免它们对着半死的合成器空等。
+touch "${kwin_ready_flag}"
+chown "${TORCHPOD_USER}:${TORCHPOD_USER}" "${kwin_ready_flag}" 2>/dev/null || true
+echo "GEMFIELD: KWin is ready (${kwin_mode})."
+
+# XWayland 的 DISPLAY 由 KWin 自己挑空闲号，这里探测出来写进 ${XDG_RUNTIME_DIR}/display，
+# 供其它 s6 服务 source，并同步进 D-Bus 激活环境。
+if [[ "${KWIN_XWAYLAND:-false}" == "true" ]]; then
+    display=""
+    for _ in $(seq 1 20); do
+        display=$(ls /tmp/.X11-unix 2>/dev/null | sed 's/^X/:/' | head -n1 || true)
+        [[ -n "${display}" ]] && break
+        sleep 1
+    done
+    if [[ -n "${display}" ]]; then
+        echo "GEMFIELD: XWayland display is ${display}"
+        export DISPLAY="${display}"
+        printf 'export DISPLAY=%s\n' "${display}" > "${XDG_RUNTIME_DIR}/display"
+        chown "${TORCHPOD_USER}:${TORCHPOD_USER}" "${XDG_RUNTIME_DIR}/display" 2>/dev/null || true
+        s6-setuidgid "$TORCHPOD_USER" dbus-update-activation-environment --all >/dev/null 2>&1 || true
+    else
+        echo "GEMFIELD WARN: XWayland display not found, X11 apps will not work."
+    fi
+fi
+
+# 占住服务位：KWin 退出时 s6 会重启本服务
+wait "${kwin_pid}"

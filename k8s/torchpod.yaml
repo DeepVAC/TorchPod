@@ -23,7 +23,9 @@ spec:
     - name: TORCHPOD_PASSWORD
       value: gemfieldisacivilnetmaintainer
     - name: TORCHPOD_MODE
-      value: VNCRDP
+      value: WEB
+    - name: PROTOCOL
+      value: x11
     - name: MLAB_DNS
       value: "192.168.0.114   ai1.gemfield.org"
     resources:
@@ -32,14 +34,16 @@ spec:
       limits:
         memory: "24Gi" 
     ports:
-    - name: vnc
-      containerPort: 5900
-    - name: novnc
-      containerPort: 7030
+    - name: http
+      containerPort: 3000
+    - name: https
+      containerPort: 3001
+    - name: rdp
+      containerPort: 3389
     livenessProbe:
       httpGet:
         path: /
-        port: novnc
+        port: http
       initialDelaySeconds: 60
       periodSeconds: 3
     volumeMounts:
@@ -92,10 +96,13 @@ spec:
     - 192.168.0.34
   ports:
     - port: 27031
-      targetPort: 7030
-      name: novnc
-    - port: 5901
-      targetPort: 5900
-      name: vnc
+      targetPort: 3000
+      name: http
+    - port: 27032
+      targetPort: 3001
+      name: https
+    - port: 3389
+      targetPort: 3389
+      name: rdp
   selector:
     app: mlab-torchpod

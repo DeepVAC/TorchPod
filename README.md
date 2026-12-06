@@ -40,60 +40,67 @@ docker pull --platform linux/amd64 gemfield/torchpod
 ```
 
 ## 1, Linux
-部署后可以在本地、vnc客户端、rdp客户端、浏览器中访问图形界面。共有如下6种部署方法：
+部署后可以在 rdp 客户端、浏览器中访问图形界面。共有如下3种部署方法：
 
 |protocol| mode  | 部署方式 |备注 |
 |--------|-------|----------|---------|
-|x11     | local |命令1     |同时支持ssh|
-|x11     | rdp   |命令2     |同时支持ssh
-|x11     | vnc   |命令3     |同时支持ssh、web|
-|wayland | local |命令4     |同时支持ssh|
-|wayland | rdp   |命令5     |同时支持ssh，尚未开发完成|
-|wayland | vnc   |命令6     |同时支持ssh、web，尚未开发完成|
+|x11     | rdp   |命令1     |同时支持ssh，推荐|
+|x11     | web   |命令2     |浏览器访问，同时支持ssh、rdp，推荐|
+|wayland | rdp   |命令3     |同时支持ssh，尚未开发完成|
+
+> **不支持的模式**：`local`（使用宿主机 X/Wayland 服务端）和 `vnc` 都没有实现，
+> 传入 `TORCHPOD_MODE=local` 或 `VNC` 时不会有任何图形界面服务启动。
+> 请使用下面的命令1（x11 + rdp）或命令2（x11 + web）。
 
 
-- 命令1: 启动图形化容器（X11），使用本地宿主机的X11服务端（注意：本地系统需要运行X服务）
-```bash
-Xephyr :2 -screen 1920x1080 -resizeable #如果本地没有X服务，启动Xephyr新建一个
-docker run -it --rm -eTORCHPOD_MODE=local -ePROTOCOL=x11 -e DISPLAY=:2 -v /tmp/.X11-unix:/tmp/.X11-unix gemfield/torchpod
-```
-或者
-```bash
-#在vt5（一般来说就是ctrl+Alt+F5对应的terminal）上启动X服务
-sudo X :5 -terminate vt5
-#切换回来
-docker run -it --device=/dev/dri --rm -eTORCHPOD_MODE=local -ePROTOCOL=x11 -e DISPLAY=:5 -v /tmp/.X11-unix:/tmp/.X11-unix gemfield/torchpod
-```
-
-- 命令2：启动图形化容器（X11），通过RDP来访问
+- 命令1：启动图形化容器（X11），通过RDP来访问（xrdp + Xorg/xorgxrdp，开箱即用）
 ```bash
 docker run -it --rm -eTORCHPOD_MODE=RDP -ePROTOCOL=x11 -p 3389:3389 gemfield/torchpod
 ```
+RDP 客户端连 `宿主机IP:3389`，用户名/密码取 `TORCHPOD_USER` / `TORCHPOD_PASSWORD`（默认 `gemfield` / `gemfield`）。
+容器内由 `xrdp-sesman` 在收到连接时按需拉起 `Xorg`（加载 `xorgxrdp` 模块）与 `startplasma-x11`，
+画面由 Xorg 直接推送给客户端，不依赖 KWin 的 screencast 插件。
+支持 krdc、mstsc、xfreerdp 等任意 RDP 客户端；同一用户断开后重连会回到原会话。
 
-- 命令3：启动图形化容器（X11），通过VNC来访问，ssh端口可选
+- 命令2：启动图形化容器（X11），通过浏览器来访问（selkies WebRTC + nginx，开箱即用）
 ```bash
-docker run -it --rm -eTORCHPOD_MODE=VNC -ePROTOCOL=x11 -p 7030:7030 -p 5900:5900 -p 20022:22 gemfield/torchpod
+docker run -it --rm -eTORCHPOD_MODE=WEB -ePROTOCOL=x11 -p 3000:3000 -p 3001:3001 -p 3389:3389 gemfield/torchpod
 ```
+浏览器打开 `http://宿主机IP:3000`（或 `https://宿主机IP:3001`，自签证书需点「继续」）。
+用户名/密码取 `TORCHPOD_USER` / `TORCHPOD_PASSWORD`（默认 `gemfield` / `gemfield`）。
 
-- 命令4：启动图形化容器（wayland），使用本地宿主机的wayland compositor（或者本地的wayland服务端）
-```bash
-docker run -it --rm --cap-add SYS_NICE --device=/dev/dri -eTORCHPOD_MODE=local -ePROTOCOL=wayland -v /tmp/.X11-unix:/tmp/.X11-unix -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/run/gemfield/wayland-0 -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.lock:/run/gemfield/wayland-0.lock gemfield/torchpod
-```
-当然，你也可以在本地启动一个新的wayland compositor（e.g. Kwin），然后TorchPod作为客户端连接这个新的wayland compositor：
-```bash
-export $(dbus-launch)
-kwin_wayland --xwayland --socket /tmp/torchpod
-#指定该unix socket来连接上述的新的wayland compositor
-docker run -it --rm --cap-add SYS_NICE --device=/dev/dri -eTORCHPOD_MODE=RDP -ePROTOCOL=wayland -v /tmp/.X11-unix:/tmp/.X11-unix -v /tmp/torchpod:/run/gemfield/wayland-0 -v /tmp/torchpod.lock:/run/gemfield/wayland-0.lock -p 3389:3389 gemfield/torchpod
-```
-- 命令5：启动图形化容器（wayland），通过RDP来访问（备注：仍需要你手动在“系统设置”中打开“远程桌面”，并设置用户名密码，并手动启动/usr/bin/krdpserver，并在连接时点击确认按钮等）
+容器内会拉起一个**常驻** Xvfb（`:11`，分辨率取 `SCR_WIDTH`x`SCR_HEIGHT`，默认 1920x1080）
++ KDE X11 会话，`selkies` 持续抓这个 X11 屏并通过 WebRTC 推给浏览器，
+`nginx` 在 3000/3001 上反代（3001 为自签 TLS 证书）。
+selkies 走的是 X11 帧缓冲捕获（pixelflux），**不依赖 KWin screencast 插件**，
+所以同样不受下面命令3 里 kRDP 黑屏问题的影响。
+
+> 这里用 Xvfb 而不是 xorgxrdp 的 xorg.conf：xorgxrdp 的 `rdp0` 输出只接受
+> RDP 客户端协商出的分辨率（`rdpRRScreenSetSize: not allowing resize`），
+> 初始固定 1024x768 且 `xrandr --mode` 一律 BadMatch；selkies 不是 RDP 客户端，
+> 拿不到这个协商通道，浏览器窗口就永远对不上桌面。Xvfb 可直接指定分辨率，
+> 且支持 selkies 通过 RANDR 动态 resize。
+
+可用环境变量：`WEB_PORT` / `WEB_HTTPS_PORT` / `SELKIES_PORT` / `WEB_DISPLAY` /
+`SCR_WIDTH` / `SCR_HEIGHT` / `SELKIES_BASIC_AUTH`（设 `false` 可免登录，仅建议内网使用）。
+凭证通过环境变量传给 selkies（`SELKIES_BASIC_AUTH_USER` / `SELKIES_BASIC_AUTH_PASSWORD`），
+不会出现在 `ps` 的命令行里。
+
+`TORCHPOD_MODE` 只要含 `WEB`（或含 `RDP`）就会同时提供 3389：web 用固定的 `:11`，
+xrdp 从 `X11DisplayOffset=10` 起按需分配 display，两者互不撞号、可并存。
+只想开 web 不要 RDP 时加 `-eXRDP_ENABLE=false`。
+
+- 命令3：启动图形化容器（wayland），通过RDP来访问（备注：仍需要你手动在“系统设置”中打开“远程桌面”，并设置用户名密码，并手动启动/usr/bin/krdpserver，并在连接时点击确认按钮等）
+
+> **已知问题**：在当前镜像（KWin 6.6.7）中，kRDP 路线**无法正常出图**。
+> kRDP 依赖 KWin 暴露 `zkde_screencast_unstable_v1`，而容器环境下 KWin 的
+> `kwin/plugins/*.so` 二进制插件全部加载失败（`/proc/<pid>/maps` 中不存在、
+> `LoadPlugin` 对 screencast/screenshot/nightlight/eis 均返回 false），
+> 该接口始终注册不出来。结果是 `--virtual-monitor` 段错误（exit 139）、
+> `--monitor 0` 连接成功但画面全黑。
+> **请改用命令1（x11 + xrdp）或命令2（x11 + web）**，两者都不经过 KWin screencast，已验证可正常出图。
 ```bash
 docker run -it --rm --cap-add SYS_NICE --device=/dev/dri -eTORCHPOD_MODE=RDP -ePROTOCOL=wayland -v /tmp/.X11-unix:/tmp/.X11-unix -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/run/gemfield/wayland-0 -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.lock:/run/gemfield/wayland-0.lock  -p 3389:3389 gemfield/torchpod
-```
-
-- 命令6：启动图形化容器（wayland），通过VNC来访问，ssh端口可选（备注：仍需要你手动启动/usr/bin/krfb，包括设置密码，并在连接时点击确认按钮等）
-```bash
-docker run -it --rm --cap-add SYS_NICE --device=/dev/dri -eTORCHPOD_MODE=VNC -ePROTOCOL=wayland -v /tmp/.X11-unix:/tmp/.X11-unix -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/run/gemfield/wayland-0 -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.lock:/run/gemfield/wayland-0.lock -p 7030:7030 -p 5900:5900 -p 20022:22 gemfield/torchpod
 ```
 
 参数中的端口号用途：
@@ -101,8 +108,8 @@ docker run -it --rm --cap-add SYS_NICE --device=/dev/dri -eTORCHPOD_MODE=VNC -eP
 |端口号 | 协议 | 用途 |
 |-------|------|------|
 |3389   |rdp   |通过rdp客户端，Windows远程桌面连接客户端|
-|5900   |vnc   |通过vnc客户端|
-|7030   |http  |通过浏览器来访问图形界面|
+|3000   |http  |通过浏览器来访问图形界面（web 模式，selkies）|
+|3001   |https |同上，TLS 自签证书|
 |20022  |ssh   |用于ssh客户端、sftp客户端、KDE Dolphin、vscode remote ssh等|
 
 注意，上表中的ssh端口号用于vscode remote ssh功能时，首先在vscode上新建ssh target，然后在"Enter SSH Connection Command"输入框中输入：
@@ -114,7 +121,7 @@ ssh -p 20022 gemfield@<your_host_running_torchpod>
 此外，如果要使用k8s集群部署方式（需要k8s集群运维经验，适合团队的协作管理），请访问[基于k8s部署torchpod](./docs/k8s_usage.md)以获得更多部署信息。
 
 ## 2, macOS
-下载并安装最新版docker desktop，以及TigerVNC Viewer客户端。启动docker desktop后：
+下载并安装最新版docker desktop。启动docker desktop后：
 - 1，在docker desktop的设置——General中，配置虚拟机选项：
 
 ![docker desktop 设置界面](https://github.com/user-attachments/assets/5123848f-78d0-4e27-b096-ec76089f706a)
@@ -146,15 +153,15 @@ ssh -p 20022 gemfield@<your_host_running_torchpod>
 
 注意1：Volumes区域自定义。
 
-注意2：你也可以将TORCHPOD_MODE配置为RDP，以使用RDP远程桌面协议。这种情况下，上述的端口号需要启用3389而非5900。
+注意2：VNC 模式未实现，请将 `TORCHPOD_MODE` 配置为 `RDP`（启用 3389）或 `WEB`（启用 3000/3001）。
 
 注意3：macOS默认的文件系统不支持区分文件名大小写，如果要将宿主机的目录挂载到TorchPod容器中，务必注意这个问题！你也可以在macOS宿主机上新建“宗卷”，选择区分文件名大小写的文件系统格式。
 
-- 5，启动TigerVNC Viewer客户端：
+- 5，用 RDP 客户端连接 `localhost:3389`，或用浏览器打开 `http://localhost:3000`：
 
-![TigerVNC Viewer](https://github.com/user-attachments/assets/604c0d17-47db-4a12-b7b4-6482475a985f)
+![RDP 客户端](https://github.com/user-attachments/assets/604c0d17-47db-4a12-b7b4-6482475a985f)
 
-输入VNC服务器地址：localhost；点击“连接”即可。你也可以在连接前点击“选项”按钮，进行一些参数配置。
+输入主机 `localhost`、用户名 `gemfield`、密码 `gemfield`，点击“连接”即可。
 
 
 ## 3, Windows
@@ -173,19 +180,18 @@ ssh -p 20022 gemfield@<your_host_running_torchpod>
 
 注意1：Volumes区域自定义。
 
-注意2：你也可以将TORCHPOD_MODE配置为VNC，以使用VNC远程桌面协议。这种情况下，上述的端口号需要启用5900而非3389。
+注意2：VNC 模式未实现，请将 `TORCHPOD_MODE` 配置为 `RDP`（启用 3389）或 `WEB`（启用 3000/3001）。
 
 注意3：Windows默认的文件系统不支持区分文件名大小写，如果要将宿主机的目录挂载到TorchPod容器中，务必注意这个问题！你也可以在宿主机上新建区分文件名大小写的文件系统格式。
 
 - 5，打开Windows自带的远程桌面连接，输入localhost、用户名（$TORCHPOD_USER)、密码($TORCHPOD_PASSWORD)来连接。
 
 # 登录
-上面已经演示过了一些TorchPod的登录方式。总共有5种方式：
+上面已经演示过了一些TorchPod的登录方式。总共有4种方式：
 - 1，docker命令：```docker exec -it```
-- 2，vnc客户端，推荐TigerVNC Viewer客户端，其可以在运行时动态调整窗口大小;
-- 3，rdp客户端，比如KRDC、remmina、Windows远程桌面等;
-- 4，浏览器：http://your_host:7030
-- 5，docker desktop的GUI界面上登陆：
+- 2，rdp客户端，比如KRDC、remmina、Windows远程桌面等;
+- 3，浏览器：http://your_host:3000
+- 4，docker desktop的GUI界面上登陆：
   ![Exec tab页面](https://github.com/user-attachments/assets/4afc2d72-b427-4778-8a83-21fb61de1a0f)
 
 
@@ -210,7 +216,190 @@ TorchPod默认提供了如下账户：
 - torchpod-ai: 基于TorchPod的PyTorch、ollama开发运行环境；
 - ![torchpod-oh](https://github.com/CivilNet/torchpod-oh)：基于TorchPod的OpenHarmony开发和编译环境。
 
+# 在TorchPod中运行Electron/Chromium应用
+
+TorchPod 里的很多桌面应用都是基于 Electron（或直接基于 Chromium）构建的，例如
+VS Code、WorkBuddy、小米 MiMo Desktop 等。这类应用在容器里启动时会遇到一组
+**共性问题**，根源都在于容器环境的隔离能力弱于普通 Linux 主机。下面先说明
+Chromium 的几个关键机制，再给出容器中的正确启动方法。
+
+## 1, 沙箱机制（sandbox）
+
+Chromium 采用**分层沙箱**架构，启动时会通过 zygote 进程 `clone()` 出新的
+PID namespace 和 network namespace，把渲染进程（renderer）、GPU 进程等放进
+隔离环境里执行。即使是 root 用户，这一步也必须成功。
+
+在容器中，这一步通常会失败：
+
+```
+Failed to move to new namespace: PID namespaces supported,
+Network namespace supported, but failed: errno = Operation not permitted
+FATAL:zygote_host_impl_linux.cc:211] Check failed: . : Invalid argument (22)
+```
+
+进程直接以 **exit code 133** 退出。原因是 Docker 默认的 seccomp 策略禁止了
+`clone` 的相关 flag，且容器默认没有 `CAP_SYS_ADMIN`——**这与用户是否为 root 无关**，
+root 在容器里同样受 seccomp 限制。
+
+> 注意：不要误以为是缺依赖库。`ldd` 检查二进制时会显示所有库都能找到，
+> 问题纯粹出在运行时创建 namespace 这一步。
+
+## 2, 共享内存（/dev/shm）
+
+Chromium 的渲染进程之间通过 `/dev/shm` 共享内存传递数据（图片、字体缓存、
+大块 DOM 数据等）。Docker 默认只给 `/dev/shm` **64MB**，而普通 Linux 主机是
+物理内存的一半。
+
+应用体量较小时 64MB 够用，但页面稍复杂就可能触发渲染进程崩溃，表现为
+**标签页/窗口突然白屏、崩溃**。这类问题比较隐蔽，常被误判为显卡问题。
+
+## 3, 显示后端（X11 / Wayland）
+
+Chromium 通过 **Ozone** 抽象层选择显示后端。当环境变量 `WAYLAND_DISPLAY`
+存在时，Electron 应用通常会优先选择 Wayland 后端。
+
+TorchPod 的镜像中设置了 `WAYLAND_DISPLAY=wayland-0`，但只有在
+`PROTOCOL=wayland` 时该 socket 才真实存在。在 `PROTOCOL=x11`（推荐使用的
+命令1、命令2 两种部署方式）下，这个 socket 并不存在，应用却仍然走了
+Wayland 后端，结果是**窗口能创建、进程也存活，但内容一片空白**。
+
+判断方法很简单，看 GPU 进程的启动参数：
+
+```bash
+pgrep -af "type=gpu-process" | grep -oE "ozone-platform=[a-z0-9]+"
+```
+
+如果输出 `ozone-platform=wayland`，而当前是 X11 会话，就是这个问题。
+
+## 4, GPU 与硬件加速
+
+容器里通常没有 `/dev/dri` 设备，也没有可用的 VA-API 驱动，日志中常见：
+
+```
+ERROR:media/gpu/vaapi/vaapi_wrapper.cc:1796] vaInitialize failed: unknown libva error
+```
+
+Chromium 会自动回退到 SwiftShader 软件渲染，**这本身不影响功能**，无需特别处理。
+只有在确认白屏与 GPU 有关时才需要加 `--disable-gpu`，因为关掉它会让
+渲染全部走 CPU，界面明显变卡。
+
+## 5, 文件描述符限制
+
+容器默认的 soft `ulimit -n` 只有 **1024**（hard limit 通常是 524288）。
+Electron 会为每个被监视的目录消耗 inotify watch 和 fd，文件一多就耗尽：
+
+```
+ERROR:base/files/file_path_watcher_inotify.cc:338] inotify_init() failed: Too many open files (24)
+```
+
+这会导致文件变更监听失效、插件热重载不工作，严重时渲染进程因拿不到资源而白屏。
+
+## 6, 路径含空格
+
+部分应用安装在带空格的路径下（如 `/opt/Xiaomi MiMo`）。若 `.desktop` 文件中
+`Exec=` 的引号处理不当，启动时会报：
+
+```
+LaunchProcess: failed to execvp: /opt/Xiaomi
+```
+
+解决办法是把包装脚本放在**不含空格**的路径下（如 `/usr/local/bin`），
+再让 `.desktop` 和 alternatives 指向它。
+
+## 容器中的正确启动方法
+
+推荐做法是**不要直接改原二进制**，而是创建一个包装脚本统一注入这些参数。
+下面以小米 MiMo Desktop 为例：
+
+```bash
+cat > /usr/local/bin/xiaomi-mimo-desktop-launch << 'EOF'
+#!/bin/bash
+# 1) 沙箱：容器无 CAP_SYS_ADMIN + seccomp 限制，zygote 无法创建 namespace
+# 2) /dev/shm 仅 64MB，渲染进程易崩溃
+# 3) soft ulimit -n 仅 1024，inotify 会耗尽 fd
+# 4) PROTOCOL=x11 时 wayland-0 socket 不存在，必须强制 X11 后端，否则白屏
+ulimit -n 524288 2>/dev/null || true
+unset WAYLAND_DISPLAY
+export QT_QPA_PLATFORM=xcb
+exec "/opt/Xiaomi MiMo/xiaomi-mimo-desktop" \
+    --no-sandbox --disable-dev-shm-usage --ozone-platform=x11 "$@"
+EOF
+chmod 755 /usr/local/bin/xiaomi-mimo-desktop-launch
+```
+
+然后把桌面入口和命令行入口都指向它：
+
+```bash
+# 桌面图标
+cp /usr/share/applications/xiaomi-mimo.desktop /usr/share/applications/xiaomi-mimo.desktop.bak
+sed -i 's|^Exec=.*|Exec=/usr/local/bin/xiaomi-mimo-desktop-launch %U|' \
+    /usr/share/applications/xiaomi-mimo.desktop
+
+# 命令行（让 xiaomi-mimo-desktop 命令也走包装脚本）
+update-alternatives --install /usr/bin/xiaomi-mimo-desktop xiaomi-mimo-desktop \
+    /usr/local/bin/xiaomi-mimo-desktop-launch 200
+```
+
+### 各参数的作用
+
+| 参数 | 解决的问题 | 不加会怎样 |
+|------|-----------|-----------|
+| `--no-sandbox` | zygote 无法创建 namespace | 启动即崩溃，exit 133 |
+| `--disable-dev-shm-usage` | /dev/shm 仅 64MB | 页面复杂时渲染进程崩溃 |
+| `--ozone-platform=x11` | 误选 Wayland 后端 | 窗口白屏，进程存活 |
+| `unset WAYLAND_DISPLAY` | 同上，从源头避免误判 | 同上 |
+| `ulimit -n 524288` | fd 被 inotify 耗尽 | 文件监听失效、偶发白屏 |
+| `--disable-gpu` | GPU 硬件加速不可用 | 一般不需要加，会变卡 |
+
+## 排查步骤
+
+遇到 Electron 应用起不来或白屏时，按这个顺序排查：
+
+```bash
+# 1. 先直接运行看退出码和报错
+"/opt/Xiaomi MiMo/xiaomi-mimo-desktop"
+echo "EXIT=$?"
+
+# 2. exit 133 + "Failed to move to new namespace" → 沙箱问题，加 --no-sandbox
+# 3. 进程活着但白屏 → 查显示后端是否选错
+pgrep -af "type=gpu-process" | grep -oE "ozone-platform=[a-z0-9]+"
+
+# 4. 确认容器里的会话类型
+echo "PROTOCOL=$PROTOCOL"
+ls /tmp/.X11-unix/ /run/$TORCHPOD_USER/wayland* 2>/dev/null
+
+# 5. 检查 fd 限制和 shm
+ulimit -n && df -h /dev/shm
+```
+
+> 小技巧：`pgrep -x` 按进程名匹配时，名字会被截断到 15 个字符
+> （`xiaomi-mimo-desktop` → `xiaomi-mimo-des`），容易误报"进程不存在"。
+> 建议用 `pgrep -af` 配合完整路径来判断。
+
+## 关于 --no-sandbox 的安全性
+
+`--no-sandbox` 会让 Chromium 的渲染进程失去隔离，**这是内网/自用容器环境的
+常规做法**。如果容器需要运行不可信内容，更稳妥的方案是给容器授予相应能力，
+让沙箱能正常启用，从而不必加这个参数：
+
+```bash
+docker run --cap-add=SYS_ADMIN ...          # 或
+docker run --security-opt seccomp=unconfined ...
+```
+
+注意：这会显著扩大容器的权限边界，需要根据实际安全要求权衡。
+
+## 持久化
+
+上述包装脚本是写在容器内的，**容器重建后会丢失**。如果希望固化到镜像中，
+可以把脚本放进仓库的 `torchpod_root/` 目录（该目录会在构建时整体 COPY 到 `/`），
+并在 `Dockerfile` 中补充对应的安装步骤；或者在 `torchpod_root/etc/cont-init.d/`
+下新增一个初始化脚本，在容器每次启动时自动创建包装脚本、修正 `.desktop`
+与 alternatives 链接。
+
 # 已知问题
 - macOS（Apple Silicon）上使用amd64处理器架构的TorchPod时，vscode无法正常运行，应该是vscode的chromium被Rosetta2翻译为arm指令时有问题；
-- PROTOCOL设置为wayland时，vnc和rdp的服务端都需要手工运行多步才能开启，因为截至目前这些服务还没有命令行启动方式。
+- PROTOCOL设置为wayland时，rdp的服务端需要手工运行多步才能开启，因为截至目前该服务还没有命令行启动方式；
+- `TORCHPOD_MODE=local` 与 `TORCHPOD_MODE=VNC` 均未实现，传入后不会有图形界面服务启动。
+- Electron/Chromium 类应用（VS Code、WorkBuddy、MiMo Desktop 等）在容器中常见沙箱崩溃、白屏、fd 耗尽等问题，详见[在TorchPod中运行Electron/Chromium应用](#在torchpod中运行electronchromium应用)。
 

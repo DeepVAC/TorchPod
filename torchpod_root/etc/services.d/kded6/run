@@ -1,0 +1,41 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+if [[ "${PROTOCOL,,}" != "wayland" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, skip kded6."
+    exec sleep infinity
+fi
+
+s6-svwait /run/service/kcminit
+
+# s6-svwait 只保证 kcminit 的 run 脚本已起。kded6 是 Qt 程序，
+# 等 KWin 的 wayland socket 与 kcminit_startup 跑完再拉起。
+wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+for _ in $(seq 1 60); do
+    [[ -S "${wayland_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${wayland_socket}" ]]; then
+    echo "GEMFIELD ERROR: wayland socket ${wayland_socket} is not ready."
+    exit 1
+fi
+kcminit_ready="${XDG_RUNTIME_DIR}/kcminit.ready"
+for _ in $(seq 1 60); do
+    [[ -f "${kcminit_ready}" ]] && break
+    sleep 1
+done
+if [[ ! -f "${kcminit_ready}" ]]; then
+    echo "GEMFIELD ERROR: kcminit_startup did not complete (${kcminit_ready} missing)."
+    exit 1
+fi
+
+# XWayland 的 DISPLAY（kde 服务探测后写入），存在就带上
+if [[ -f "${XDG_RUNTIME_DIR}/display" ]]; then
+    # shellcheck disable=SC1091
+    . "${XDG_RUNTIME_DIR}/display"
+fi
+
+echo "GEMFIELD: start kded6..."
+exec s6-setuidgid "$TORCHPOD_USER" /usr/bin/kded6

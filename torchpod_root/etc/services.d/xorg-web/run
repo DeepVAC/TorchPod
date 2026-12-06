@@ -1,0 +1,48 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+# web 桌面模式的常驻 X 服务。
+#
+# 为什么不用 xrdp 那套按需 Xorg：xrdp 是「有 RDP 客户端连进来才起 Xorg」，
+# 而 selkies 需要一个一直存在的 X 显示来持续抓屏推送。
+# 所以 web 模式自己拉一个常驻 X 服务，固定用 :11（xrdp 从 X11DisplayOffset=10
+# 开始分配，两者不会撞号）。
+#
+# 为什么用 Xvfb 而不是 xorgxrdp 的 xorg.conf：
+#   xorgxrdp 的 rdp0 输出只认 RDP 客户端协商出来的分辨率（实测
+#   `rdpRRScreenSetSize: not allowing resize`），初始固定 1024x768 且
+#   xrandr --mode 一律 BadMatch。selkies 不是 RDP 客户端，拿不到协商通道，
+#   浏览器窗口大小就永远对不上桌面。
+#   Xvfb 可以直接按 SCR_WIDTH x SCR_HEIGHT 起屏（默认 1920x1080），
+#   web 模式与 xrdp 模式也因此完全解耦，互不影响。
+if [[ "${TORCHPOD_MODE,,}" != *"web"* ]]; then
+    echo "GEMFIELD: TORCHPOD_MODE=${TORCHPOD_MODE}, skip xorg-web."
+    exec sleep infinity
+fi
+
+if [[ "${PROTOCOL,,}" != "x11" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, web mode needs x11, skip xorg-web."
+    exec sleep infinity
+fi
+
+export WEB_DISPLAY="${WEB_DISPLAY:-:11}"
+
+# 清掉上一轮残留的锁与 socket，否则 X 服务会因 display 被占而直接退出
+rm -f "/tmp/.X${WEB_DISPLAY#:}-lock" "/tmp/.X11-unix/X${WEB_DISPLAY#:}"
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+screen_w="${SCR_WIDTH:-1920}"
+screen_h="${SCR_HEIGHT:-1080}"
+
+echo "GEMFIELD: start Xvfb on ${WEB_DISPLAY} (${screen_w}x${screen_h}x24) for web desktop..."
+# -ac 关闭访问控制：Xvfb 的 socket 权限在容器里跨 uid 容易出问题，
+# 访问控制交给 nginx 的 basic auth 与端口映射即可。
+exec s6-setuidgid "$TORCHPOD_USER" \
+    env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    /usr/bin/Xvfb "$WEB_DISPLAY" \
+        -screen 0 "${screen_w}x${screen_h}x24" \
+        -nolisten tcp \
+        -ac

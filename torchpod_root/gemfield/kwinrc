@@ -1,0 +1,12 @@
+[Compositing]
+OpenGLIsUnsafe=false
+# xorgxrdp 是软件/半软件渲染，合成会带来明显卡顿。
+# 仅对 X11 会话关闭；Wayland 会话（krdp 路线）不受此键影响。
+# 注意：KConfig 的注释符是 #，用 ; 会被当成 "Invalid entry (missing '=')" 刷错误日志。
+Enabled=false
+
+[Wayland]
+InputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop
+
+[X11]
+InputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop

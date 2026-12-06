@@ -1,0 +1,47 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+# web 桌面模式的 KDE 会话，跑在 xorg-web 拉起的常驻 Xorg 上。
+if [[ "${TORCHPOD_MODE,,}" != *"web"* ]]; then
+    echo "GEMFIELD: TORCHPOD_MODE=${TORCHPOD_MODE}, skip kde-web."
+    exec sleep infinity
+fi
+
+if [[ "${PROTOCOL,,}" != "x11" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, web mode needs x11, skip kde-web."
+    exec sleep infinity
+fi
+
+export WEB_DISPLAY="${WEB_DISPLAY:-:11}"
+
+s6-svwait /run/service/xorg-web
+
+# 等 X socket 真正建好——s6-svwait 只保证进程已起
+x_socket="/tmp/.X11-unix/X${WEB_DISPLAY#:}"
+for _ in $(seq 1 60); do
+    [[ -S "${x_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${x_socket}" ]]; then
+    echo "GEMFIELD ERROR: X socket ${x_socket} is not ready."
+    exit 1
+fi
+
+# web 模式是 X11 会话，必须清掉镜像里为 Wayland 准备的变量
+export XDG_SESSION_TYPE=x11
+unset WAYLAND_DISPLAY
+unset QT_QPA_PLATFORM
+export DISPLAY="${WEB_DISPLAY}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}"
+export SHELL=/bin/bash
+
+# 无人值守场景必须关自动锁屏，否则浏览器侧只看到锁屏界面且无法解锁
+s6-setuidgid "$TORCHPOD_USER" kwriteconfig6 \
+    --file "$HOME/.config/kscreenlockerrc" --group Daemon --key Autolock false 2>/dev/null || true
+
+echo "GEMFIELD: start KDE X11 session on ${WEB_DISPLAY}..."
+# dbus-launch 为 web 会话拉起独立 session bus；--exit-with-session 保证桌面退出时一起收掉
+exec s6-setuidgid "$TORCHPOD_USER" \
+    /usr/bin/dbus-launch --exit-with-session /usr/bin/startplasma-x11

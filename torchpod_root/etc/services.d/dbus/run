@@ -1,0 +1,9 @@
+#!/command/with-contenv bash
+
+set -eu
+set -o pipefail
+
+file="/run/dbus/pid"
+[ -f "$file" ] && rm -f "$file"
+
+exec /usr/bin/dbus-daemon --system --nofork
