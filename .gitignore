@@ -127,3 +127,12 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# v1.0 的 s6 legacy-services / cont-init.d 备份，供回滚用，不入库
+.legacy-backup/
+
+# 上面 Python 模板带来的通用规则 `lib/` / `var/` / `share/` 会误伤 s6-overlay 的
+# 运行时目录——/etc/s6-overlay/lib/torchpod-env.sh 是所有 run 脚本 source 的环境加载器，
+# 必须入库，否则新克隆构建出来的镜像所有 svc-* 都会因为缺环境变量而失败。
+!torchpod_root/etc/s6-overlay/lib/
+!torchpod_root/etc/s6-overlay/lib/**

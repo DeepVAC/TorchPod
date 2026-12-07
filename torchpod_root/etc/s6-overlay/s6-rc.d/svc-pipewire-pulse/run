@@ -1,0 +1,23 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# pipewire-pulse：PulseAudio 兼容层。
+#
+# 与 3bb(webtop) 的 svc-pulseaudio 功能等价——3bb 跑的是真正的 pulseaudio 守护进程，
+# TorchPod 用 PipeWire 自带的兼容层实现同样的接口。selkies 的 pcmflux 音频管线
+# 通过它抓桌面音频。
+
+set -eu
+set -o pipefail
+
+pipewire_socket="${XDG_RUNTIME_DIR}/pipewire-0"
+for _ in $(seq 1 30); do
+    [[ -S "${pipewire_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${pipewire_socket}" ]]; then
+    echo "GEMFIELD ERROR: PipeWire socket ${pipewire_socket} is not ready."
+    exit 1
+fi
+
+echo "GEMFIELD: start pipewire-pulse..."
+exec s6-setuidgid "$TORCHPOD_USER" /usr/bin/pipewire-pulse

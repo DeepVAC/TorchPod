@@ -1,0 +1,71 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init：selkies 运行时参数准备。
+#
+# 对应 3bb(webtop) 的 init-selkies-config，但按 TorchPod 的变量体系重写。
+# 3bb 那一版大量逻辑是给 openbox/labwc + proot-apps 用的，TorchPod 用 KDE，
+# 所以只保留真正需要的部分：认证凭证、CUPS、gamepad 设备节点、编码器选择。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+# ---- 认证 ----
+# SELKIES_BASIC_AUTH=true  （默认）走 HTTP Basic 认证，密码取 TORCHPOD_PASSWORD
+# SELKIES_BASIC_AUTH=false 完全开放，仅适合内网/本地调试
+# 凭证写进 container_environment 而非命令行，避免密码出现在 ps / /proc/<pid>/cmdline。
+# 注意变量名是 SELKIES_BASIC_AUTH_USER（selkies 2.3），写成 SELKIES_BASIC_AUTH_USERNAME
+# 会被忽略并回退到默认用户名 "ubuntu"，导致 401 Invalid Credentials。
+basic_auth="${SELKIES_BASIC_AUTH:-true}"
+if [[ "${basic_auth,,}" == "true" ]]; then
+    printf '%s' "$TORCHPOD_USER"     > /run/s6/container_environment/SELKIES_BASIC_AUTH_USER
+    printf '%s' "$TORCHPOD_PASSWORD" > /run/s6/container_environment/SELKIES_BASIC_AUTH_PASSWORD
+    printf 'true'  > /run/s6/container_environment/SELKIES_ENABLE_BASIC_AUTH
+else
+    printf 'false' > /run/s6/container_environment/SELKIES_ENABLE_BASIC_AUTH
+fi
+
+# ---- 打印 ----
+# selkies 自带 cupsd，需要 CUPS_SERVER 指向它的 socket 才会把打印任务交给浏览器
+if [[ -z ${CUPS_SERVER:-} && "${SELKIES_PRINTING_ENABLED:-true}" != "false" ]]; then
+    printf '%s' "${XDG_RUNTIME_DIR}/selkies-cups/cups.sock" > /run/s6/container_environment/CUPS_SERVER
+fi
+
+# ---- gamepad 设备节点 ----
+# 容器里 /dev/input 通常不存在，selkies 退化为 Input Interposer 方案（不需要内核 uinput）。
+# 这里补建节点，让 gamepad 能真正到达应用。
+mkdir -pm1777 /dev/input
+if [[ -z ${NO_GAMEPAD:-} ]] && mknod /dev/input/js0 c 13 0 2>/dev/null; then
+    for n in 1 2 3; do mknod "/dev/input/js${n}" c 13 "$n" 2>/dev/null || true; done
+    for n in 1000 1001 1002 1003; do
+        mknod "/dev/input/event${n}" c 13 "$((n - 1000 + 1064))" 2>/dev/null || true
+    done
+    chmod 777 /dev/input/js* /dev/input/event* 2>/dev/null || true
+    echo "GEMFIELD: gamepad device nodes created."
+else
+    printf 'false' > /run/s6/container_environment/SELKIES_GAMEPAD_ENABLED
+    echo "GEMFIELD: gamepad disabled (no device nodes)."
+fi
+
+# ---- 编码器 ----
+# 3bb 把 x264enc 映射成 h264enc（老版本 selkies 的命名）；2.3.0 两者都认，
+# 这里做同样的规范化，避免用户按 3bb 的习惯设 SELKIES_ENCODER=x264enc 时不生效。
+case "${SELKIES_ENCODER:-}" in
+    *x264enc*)
+        printf '%s' "${SELKIES_ENCODER}" | sed 's/x264enc/h264enc/g' \
+            > /run/s6/container_environment/SELKIES_ENCODER
+        ;;
+esac
+
+# ---- GPU 渲染节点 ----
+# 有单一 renderD128 时交给 selkies 做硬件编码 / KWin 走 DRM
+if [ -e /dev/dri/renderD128 ] && [ ! -e /dev/dri/renderD129 ] && [ -z ${DRINODE:-} ]; then
+    printf '/dev/dri/renderD128' > /run/s6/container_environment/DRINODE
+    echo "GEMFIELD: DRINODE=/dev/dri/renderD128"
+fi
+
+# ---- 清理上一轮残留 ----
+rm -f /dev/shm/audio.lock
+
+echo "GEMFIELD: selkies config done."

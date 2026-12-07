@@ -1,0 +1,15 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# 系统级 D-Bus。
+#
+# 对应 3bb(webtop) 的 svc-dbus。3bb 的版本把日志丢进 /dev/null，
+# 这里保留输出——KDE 的 PackageKit / polkit / upower 激活失败时这些日志很有用。
+
+set -eu
+set -o pipefail
+
+mkdir -p /run/dbus
+chown messagebus:messagebus /run/dbus
+rm -f /run/dbus/pid
+
+exec /usr/bin/dbus-daemon --system --nofork --nosyslog

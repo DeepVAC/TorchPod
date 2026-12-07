@@ -21,8 +21,6 @@ spec:
       value: gemfield
     - name: TORCHPOD_PASSWORD
       value: gemfield
-    - name: TORCHPOD_MODE
-      value: VNCRDP
     resources:
       requests:
         memory: "3Gi"

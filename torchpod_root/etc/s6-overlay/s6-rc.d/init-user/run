@@ -1,0 +1,130 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init 第一步：用户、组、运行时目录、密码。
+#
+# 由原 /etc/cont-init.d/00-init-user.sh 迁移而来，语义不变。
+# s6-rc 的 oneshot：跑完即退出，下游通过 dependencies.d/init-user 声明依赖。
+
+set -eu
+set -o pipefail
+
+# 容器以 root 启动时 HOME 会被置为 /root，这里统一指向 gemfield 的家目录
+export HOME="$TORCHPOD_HOME"
+
+if [[ -z ${TORCHPOD_USER:-} || -z ${TORCHPOD_PASSWORD:-} ]]; then
+    echo "ERROR: Please add TORCHPOD_USER & TORCHPOD_PASSWORD env to docker run command"
+    exit 1
+fi
+
+if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
+    echo "ERROR: Please add XDG_RUNTIME_DIR env to docker run command"
+    exit 1
+fi
+
+if [[ -z ${HOME:-} ]]; then
+    echo "ERROR: Please add HOME env to docker run command"
+    exit 1
+fi
+
+echo "Step1: change username, usergroup and home dir"
+if [[ "${TORCHPOD_USER}" == "gemfield" ]]; then
+    echo "NOTE: user is ${TORCHPOD_USER}, nothing need to be changed."
+else
+    echo "NOTE: will change user from gemfield to ${TORCHPOD_USER}"
+    usermod -md "$HOME" -s /bin/bash -l "$TORCHPOD_USER" gemfield && groupmod -n "$TORCHPOD_USER" gemfield
+fi
+
+echo "Step2: align render group id with host /dev/dri"
+# 目标 gid 的确定顺序：
+#   1. 显式传入的 RENDER_ID（最高优先级，便于手工覆盖）
+#   2. 从挂载进来的 /dev/dri 设备节点读取属主 gid（真实反映宿主机 render 组）
+#   3. 都没有 → 保持构建期 groupadd render 拿到的 gid，不做处理
+# 注意 --device /dev/dri 只映射设备节点、不映射 gid，所以容器内 render 组必须与
+# 宿主机上该设备的属主 gid 一致，用户才能打开 DRM render node。
+target_gid=""
+if [[ -n ${RENDER_ID:-} ]]; then
+    target_gid="$RENDER_ID"
+    echo "NOTE: RENDER_ID is set, will use ${target_gid}"
+else
+    # 只认 renderD*（DRM render node）。card* 的属主常是 video 组等基础组，
+    # 把 render 对齐到它们没有意义，且会因占用而移走 video 等关键组，得不偿失。
+    for dev in /dev/dri/renderD*; do
+        [[ -e "$dev" ]] || continue
+        dev_gid="$(stat -c '%g' "$dev" 2>/dev/null || true)"
+        [[ -n "$dev_gid" && "$dev_gid" != "0" ]] || continue
+        target_gid="$dev_gid"
+        echo "NOTE: detected host render gid ${target_gid} from ${dev}"
+        break
+    done
+fi
+
+if [[ -z "$target_gid" ]]; then
+    echo "NOTE: no RENDER_ID and no usable /dev/dri device, keep current render gid."
+elif ! getent group render >/dev/null; then
+    echo "NOTE: render group missing, create it with gid ${target_gid}."
+    groupadd -g "$target_gid" render || {
+        echo "WARN: create render group with gid ${target_gid} failed, continue without it."
+    }
+else
+    current_gid="$(getent group render | cut -d: -f3 || true)"
+    if [[ "$current_gid" == "$target_gid" ]]; then
+        echo "NOTE: render gid is already ${target_gid}, nothing need to be changed."
+    else
+        echo "NOTE: will set render group id from ${current_gid:-unknown} to ${target_gid}"
+        if groupmod -g "$target_gid" render 2>/dev/null; then
+            echo "NOTE: render gid set to ${target_gid}."
+        else
+            # 目标 gid 已被容器内其它系统组占用（如 dhcpcd/avahi 等）。
+            # 把占用者挪到一个空闲 gid，再让 render 占住目标 gid。
+            echo "NOTE: gid ${target_gid} is taken by another group, relocating it."
+            free_gid=""
+            for g in $(seq 1001 1100); do
+                if ! getent group "$g" >/dev/null; then
+                    free_gid="$g"
+                    break
+                fi
+            done
+            occupant="$(getent group "$target_gid" | cut -d: -f1 || true)"
+            # 基础组不能动：移走会破坏显示/音频/登录等系统功能（实测移走 video 后
+            # gemfield 就失去了访问显示设备的权限）。只允许挪系统服务组。
+            case "$occupant" in
+                video|audio|render|tty|staff|users|root|adm|sudo|shadow|utmp|dialout|plugdev|cdrom|floppy|dip|netdev|kvm|input|sgx|"")
+                    echo "WARN: gid ${target_gid} is held by base group '${occupant}', keep render gid ${current_gid}."
+                    ;;
+                *)
+                    if [[ -z "$free_gid" ]]; then
+                        echo "WARN: no free gid found, keep render gid ${current_gid}."
+                    elif groupmod -g "$free_gid" "$occupant" && groupmod -g "$target_gid" render; then
+                        echo "NOTE: moved ${occupant} to gid ${free_gid}, render is now ${target_gid}."
+                    else
+                        echo "WARN: relocate failed, keep render gid ${current_gid}."
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+fi
+# 无论 gid 是否对齐成功，都确保服务用户能进 render 组
+if getent group render >/dev/null; then
+    usermod -aG render "$TORCHPOD_USER" 2>/dev/null || true
+fi
+
+echo "Step3: mkdir XDG_RUNTIME_DIR"
+mkdir -p "$XDG_RUNTIME_DIR"
+chown "$TORCHPOD_USER:$TORCHPOD_USER" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+echo "Step4: change password for $TORCHPOD_USER"
+echo "$TORCHPOD_USER:$TORCHPOD_PASSWORD" | chpasswd
+
+echo "Step5: add user $TORCHPOD_USER to sudo group"
+echo "$TORCHPOD_USER ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+echo "$TORCHPOD_USER ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/default
+
+# kRDP 的 NLA/NTLM 认证要读 /etc/shadow 取密码哈希（640 root:shadow），
+# 而 krdpserver 以普通用户运行，读不到会报 "Could not find user in SAM database"。
+# 加入 shadow 组即可。该用户本就有 NOPASSWD sudo，不构成权限提升。
+echo "Step6: add user $TORCHPOD_USER to shadow group (required by kRDP NTLM auth)"
+usermod -aG shadow "$TORCHPOD_USER"
+
+echo "NOTE: user config succeeded."

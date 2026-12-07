@@ -1,7 +1,8 @@
 [Compositing]
 OpenGLIsUnsafe=false
-# xorgxrdp 是软件/半软件渲染，合成会带来明显卡顿。
-# 仅对 X11 会话关闭；Wayland 会话（krdp 路线）不受此键影响。
+# 基线值：软件/半软件渲染下合成会带来明显卡顿，所以默认关闭。
+# Wayland 分支下 startwm_wayland.sh 会无条件覆写本键为 true
+# （kRDP 依赖 KWin 的 zkde_screencast，而 rdp 通道恒定开启）。
 # 注意：KConfig 的注释符是 #，用 ; 会被当成 "Invalid entry (missing '=')" 刷错误日志。
 Enabled=false
 

@@ -1,0 +1,121 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init：视频设备权限与 GPU 编码环境。
+#
+# 对应 3bb(webtop) 的 init-video，逻辑一致但用户换成 TORCHPOD_USER。
+# 作用：把 /dev/dri、/dev/dvb 的属组权限补齐，让 KWin 的 DRM 后端与
+# selkies 的硬件编码器都能打开设备。
+
+set -eu
+set -o pipefail
+
+FILES=$(find /dev/dri /dev/dvb -type c -print 2>/dev/null || true)
+
+for i in $FILES; do
+    VIDEO_GID=$(stat -c '%g' "${i}")
+    VIDEO_UID=$(stat -c '%u' "${i}")
+    if id -u "$TORCHPOD_USER" | grep -qw "${VIDEO_UID}"; then
+        echo "**** permissions for ${i} are good ****"
+    elif id -G "$TORCHPOD_USER" | grep -qw "${VIDEO_GID}" \
+         && [ "$(stat -c '%A' "${i}" | cut -b 5,6)" = "rw" ]; then
+        echo "**** permissions for ${i} are good ****"
+    else
+        if ! id -G "$TORCHPOD_USER" | grep -qw "${VIDEO_GID}"; then
+            VIDEO_NAME=$(getent group "${VIDEO_GID}" | awk -F: '{print $1}')
+            if [ -z "${VIDEO_NAME}" ]; then
+                VIDEO_NAME="video$(head /dev/urandom | tr -dc 'a-z0-9' | head -c4)"
+                groupadd "${VIDEO_NAME}"
+                groupmod -g "${VIDEO_GID}" "${VIDEO_NAME}"
+                echo "**** creating video group ${VIDEO_NAME} with id ${VIDEO_GID} ****"
+            fi
+            usermod -a -G "${VIDEO_NAME}" "$TORCHPOD_USER"
+            echo "**** adding ${i} to video group ${VIDEO_NAME} ****"
+        fi
+        if [ "$(stat -c '%A' "${i}" | cut -b 5,6)" != "rw" ]; then
+            echo "**** ${i} lacks group rw, attempting to fix inside the container ****"
+            echo "**** if it doesn't work, run on the docker host: sudo chmod g+rw ${i} ****"
+            chmod g+rw "${i}" || true
+        fi
+    fi
+done
+
+# 挂载了 GPU 且用户没显式指定时，打开自动 GPU 选择
+if [ "$(uname -m)" = "x86_64" ] \
+  && ls /dev/dri/renderD* >/dev/null 2>&1 \
+  && [ -z ${AUTO_GPU:-} ] && [ -z ${DRINODE:-} ]; then
+    printf 'true' > /run/s6/container_environment/AUTO_GPU
+    AUTO_GPU=true
+    echo "**** AUTO_GPU enabled ****"
+fi
+
+# 老款 Intel（10 代及以下）VA-API 需要 i965 驱动
+if [ "$(uname -m)" = "x86_64" ] && ! which nvidia-smi >/dev/null 2>&1; then
+    ENCODING_DEVICE="${DRI_NODE:-}"
+    # AUTO_GPU 可能未设置（没有 GPU 时上面的分支不会跑），set -u 下必须给默认值
+    if [ -z "${ENCODING_DEVICE}" ] && [[ "${AUTO_GPU:-false,,}" == "true" ]]; then
+        ENCODING_DEVICE=$(ls /dev/dri/renderD* 2>/dev/null | head -n1)
+    fi
+    if [ -n "${ENCODING_DEVICE}" ] && [ -e "${ENCODING_DEVICE}" ]; then
+        if LIBVA_DRIVER_NAME=i965 vainfo --display drm --device "${ENCODING_DEVICE}" >/dev/null 2>&1; then
+            echo "**** Intel i965 driver required for this GPU ****"
+            printf 'i965' > /run/s6/container_environment/LIBVA_DRIVER_NAME
+        fi
+    fi
+fi
+
+# NVIDIA：补齐 nvidia-container-toolkit 可能漏放的 ICD / vendor 文件
+if which nvidia-smi >/dev/null 2>&1 && ls -A /dev/dri >/dev/null 2>&1; then
+    echo "**** NVIDIA GPU detected ****"
+    if [ -z "$(find /etc/OpenCL/vendors -name '*nvidia*.icd' 2>/dev/null)" ]; then
+        mkdir -pm755 /etc/OpenCL/vendors/
+        echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
+        echo "**** Setting up OpenCL ICD for NVIDIA ****"
+    fi
+    if [ -z "$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -name '*nvidia*.json' 2>/dev/null)" ]; then
+        VULKAN_API_VERSION=$(ldconfig -p | grep "libvulkan.so" | awk '{print $NF}' | xargs readlink 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" || true)
+        [ -z "${VULKAN_API_VERSION}" ] && VULKAN_API_VERSION="1.1.0"
+        mkdir -pm755 /etc/vulkan/icd.d/
+        cat > /etc/vulkan/icd.d/nvidia_icd.json <<EOF
+{
+    "file_format_version" : "1.0.0",
+    "ICD": {
+        "library_path": "libGLX_nvidia.so.0",
+        "api_version" : "${VULKAN_API_VERSION}"
+    }
+}
+EOF
+        echo "**** Setting up Vulkan ICD for NVIDIA ****"
+    fi
+    if [ -z "$(find /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d -name '*nvidia*.json' 2>/dev/null)" ]; then
+        mkdir -pm755 /etc/glvnd/egl_vendor.d/
+        cat > /etc/glvnd/egl_vendor.d/10_nvidia.json <<'EOF'
+{
+    "file_format_version" : "1.0.0",
+    "ICD": {
+        "library_path": "libEGL_nvidia.so.0"
+    }
+}
+EOF
+        echo "**** Setting up EGL vendor file for NVIDIA ****"
+    fi
+    # GLX 路由到 NVIDIA 库
+    GLX_NODE="${DRINODE:-}"
+    if [ -z "${GLX_NODE}" ]; then
+        for node in /dev/dri/renderD*; do
+            [ -e "${node}" ] || continue
+            drv="$(readlink -f "/sys/class/drm/$(basename "${node}")/device/driver" 2>/dev/null)"
+            case "${drv##*/}" in nvidia|nvidia-drm) GLX_NODE="${node}"; break ;; esac
+        done
+    fi
+    if [ -n "${GLX_NODE}" ] && [ "${DISABLE_DRI3:-false}" == "false" ]; then
+        drv="$(readlink -f "/sys/class/drm/$(basename "${GLX_NODE}")/device/driver" 2>/dev/null)"
+        case "${drv##*/}" in
+            nvidia|nvidia-drm)
+                echo "**** Routing GLX to the NVIDIA library ****"
+                printf 'nvidia' > /run/s6/container_environment/__GLX_VENDOR_LIBRARY_NAME
+                ;;
+        esac
+    fi
+fi
+
+echo "NOTE: video init succeeded."

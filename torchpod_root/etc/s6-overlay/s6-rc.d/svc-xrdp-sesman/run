@@ -1,0 +1,23 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# svc-xrdp-sesman：RDP 会话管理，负责认证用户并按需拉起 Xorg(xorgxrdp) + startwm.sh。
+#
+# X11 分支专用。Wayland 分支的 RDP 由 svc-krdp 提供，本服务空转。
+
+set -eu
+set -o pipefail
+
+wayland="$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo false)"
+
+if [[ "${wayland}" == "true" ]]; then
+    echo "GEMFIELD: PROTOCOL=wayland, use kRDP instead of xrdp."
+    exec sleep infinity
+fi
+
+# sesman 的 socket 目录，xrdp 靠它找到 sesman
+mkdir -p /run/xrdp/sockdir
+chmod 755 /run/xrdp/sockdir
+mkdir -p /var/log/xrdp
+
+echo "GEMFIELD: start xrdp-sesman..."
+exec /usr/sbin/xrdp-sesman --nodaemon

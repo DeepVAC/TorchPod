@@ -1,0 +1,44 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init：渲染 nginx 站点配置并准备 TLS 证书。
+#
+# 对应 3bb(webtop) 的 init-nginx，逻辑一致但用 TorchPod 的模板与端口变量。
+# 与旧版 nginx-web 服务脚本的区别：这里只做「配置渲染 + 证书」，
+# 真正启动 nginx 交给 svc-nginx（s6-rc 依赖图保证它在 selkies 之后）。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+SELKIES_PORT="${SELKIES_PORT:-8082}"
+WEB_PORT="${WEB_PORT:-3000}"
+WEB_HTTPS_PORT="${WEB_HTTPS_PORT:-3001}"
+
+mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/nginx/ssl
+
+# 用环境变量渲染站点配置（端口可改）
+sed -e "s|__WEB_PORT__|${WEB_PORT}|g" \
+    -e "s|__WEB_HTTPS_PORT__|${WEB_HTTPS_PORT}|g" \
+    -e "s|__SELKIES_PORT__|${SELKIES_PORT}|g" \
+    /etc/nginx/sites-available/torchpod-web.template \
+    > /etc/nginx/sites-available/torchpod-web
+
+rm -f /etc/nginx/sites-enabled/default
+ln -sf /etc/nginx/sites-available/torchpod-web /etc/nginx/sites-enabled/torchpod-web
+
+# HTTPS 证书：缺失就现场自签一张（浏览器会提示不受信任，点继续即可）。
+# 文件名必须与 nginx 站点模板里的 ssl_certificate_key 一致（cert.key）。
+if [[ ! -s /etc/nginx/ssl/cert.pem || ! -s /etc/nginx/ssl/cert.key ]]; then
+    echo "GEMFIELD: generate self-signed TLS cert for nginx..."
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+        -keyout /etc/nginx/ssl/cert.key \
+        -out /etc/nginx/ssl/cert.pem \
+        -subj "/CN=torchpod" >/dev/null 2>&1
+    chmod 600 /etc/nginx/ssl/cert.key
+fi
+
+# 语法检查放这里做：nginx 起来后才发现配置错误会反复重启
+nginx -t
+
+echo "GEMFIELD: nginx init done (http ${WEB_PORT} / https ${WEB_HTTPS_PORT} -> selkies ${SELKIES_PORT})."

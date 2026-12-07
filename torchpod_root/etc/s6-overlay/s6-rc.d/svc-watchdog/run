@@ -1,0 +1,37 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# 桌面进程看门狗（对齐 3bb 的 svc-watchdog）。
+#
+# 3bb 的 watchdog 监控 openbox/labwc 的 autostart 脚本；TorchPod 的桌面由
+# svc-de 里的 startwm_wayland.sh / startwm_x11.sh 拉起，所以这里监控的是
+# 「桌面会话是否还活着」——plasmashell 崩了但 KWin 还在时用户只会看到黑屏，
+# 这时主动重启整个 svc-de 比等用户发现要好。
+#
+# 默认关闭（RESTART_APP != true），保持与 3bb 一致的默认行为。
+
+set -eu
+set -o pipefail
+
+if [[ "${RESTART_APP:-false,,}" != "true" ]]; then
+    echo "GEMFIELD: RESTART_APP is not true, watchdog idle."
+    exec sleep infinity
+fi
+
+echo "GEMFIELD: desktop watchdog enabled (interval ${WATCHDOG_INTERVAL:-30}s)."
+
+while true; do
+    sleep "${WATCHDOG_INTERVAL:-30}"
+
+    # KWin 与 plasmashell 都必须活着；任一缺失即视为桌面故障
+    if ! pgrep -u "$TORCHPOD_USER" -x kwin_wayland >/dev/null 2>&1 \
+       && ! pgrep -u "$TORCHPOD_USER" -x kwin_x11 >/dev/null 2>&1; then
+        echo "GEMFIELD WATCHDOG: no KWin compositor running, restarting svc-de..."
+        s6-svc -t /run/service/svc-de 2>/dev/null || true
+        continue
+    fi
+
+    if ! pgrep -u "$TORCHPOD_USER" -x plasmashell >/dev/null 2>&1; then
+        echo "GEMFIELD WATCHDOG: plasmashell is gone, restarting svc-de..."
+        s6-svc -t /run/service/svc-de 2>/dev/null || true
+    fi
+done

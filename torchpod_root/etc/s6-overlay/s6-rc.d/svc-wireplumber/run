@@ -1,0 +1,21 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# WirePlumber：PipeWire 的会话管理器。
+
+set -eu
+set -o pipefail
+
+# s6-rc 依赖图保证 svc-pipewire 的 run 已起，但 PipeWire socket 可能还没建好。
+# 抢跑会报 "Failed to connect to PipeWire" 然后被 s6 拉起重试。
+pipewire_socket="${XDG_RUNTIME_DIR}/pipewire-0"
+for _ in $(seq 1 30); do
+    [[ -S "${pipewire_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${pipewire_socket}" ]]; then
+    echo "GEMFIELD ERROR: PipeWire socket ${pipewire_socket} is not ready."
+    exit 1
+fi
+
+echo "GEMFIELD: start wireplumber..."
+exec s6-setuidgid "$TORCHPOD_USER" /usr/bin/wireplumber

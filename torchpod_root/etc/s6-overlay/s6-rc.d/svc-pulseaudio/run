@@ -1,0 +1,23 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# 真正的 pulseaudio 守护进程（可选，3bb 风格）。
+#
+# 默认不启动：TorchPod 用 PipeWire 栈（svc-pipewire + svc-wireplumber +
+# svc-pipewire-pulse）已经覆盖了 PulseAudio 接口。
+# 只有当用户显式设置 AUDIO_BACKEND=pulseaudio 时才走这里——
+# 典型场景是某个应用与 pipewire-pulse 兼容不好，需要原生 pulseaudio。
+
+set -eu
+set -o pipefail
+
+if [[ "${AUDIO_BACKEND:-pipewire}" != "pulseaudio" ]]; then
+    echo "GEMFIELD: AUDIO_BACKEND=${AUDIO_BACKEND:-pipewire}, skip native pulseaudio."
+    exec sleep infinity
+fi
+
+echo "GEMFIELD: start native pulseaudio (AUDIO_BACKEND=pulseaudio)..."
+exec s6-setuidgid "$TORCHPOD_USER" \
+    /usr/bin/pulseaudio \
+        --log-level=0 \
+        --log-target=stderr \
+        --exit-idle-time=-1

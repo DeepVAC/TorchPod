@@ -1,0 +1,9 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# OpenSSH 服务（TorchPod 保留项，3bb 没有）。
+
+set -eu
+set -o pipefail
+
+echo "GEMFIELD: start opensshd..."
+exec /usr/sbin/sshd -D

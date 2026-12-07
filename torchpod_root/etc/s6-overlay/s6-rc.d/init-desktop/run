@@ -1,0 +1,65 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init 第三步：桌面环境预置（KDE 配置、桌面图标、输入法、欢迎语）。
+#
+# 由原 /etc/cont-init.d/01-init.sh 的 KDE 部分 + 03-user-op.sh 合并而来。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/.config"
+s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/.local/share/konsole"
+s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/.local/share/fcitx5/pinyin"
+s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/.local/state"
+s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/Desktop"
+
+# 用户头像
+cp /gemfield.png "$HOME/.face.icon"
+
+# 仅首次启动写入默认配置，避免每次重启覆盖用户的个性化设置
+if [ ! -f "$HOME/.config/kdeglobals" ]; then
+    cat <<'EOT' > "$HOME/.config/kdeglobals"
+[KDE]
+ColorScheme=BreezeLight
+SingleClick=false
+contrast=4
+widgetStyle=Breeze
+EOT
+fi
+
+# 桌面图标
+cat /usr/share/applications/org.kde.dolphin.desktop > "$HOME/Desktop/dolphin.desktop"
+cat /usr/share/applications/org.kde.konsole.desktop > "$HOME/Desktop/konsole.desktop"
+
+# 屏幕锁：无人值守容器必须关闭自动锁屏，否则远端只看到锁屏界面且无法解锁
+cp /gemfield/kscreenlockerrc "$HOME/.config/kscreenlockerrc"
+
+# 终端默认配置
+cp /gemfield/konsolerc "$HOME/.config/konsolerc"
+cp /gemfield/Default.profile "$HOME/.local/share/konsole/Default.profile"
+
+# 合成器配置基线：这里给的是 Enabled=false（软件渲染下合成会明显卡顿）。
+# Wayland 分支下 startwm_wayland.sh 会无条件覆写为 Enabled=true
+# + Plugins/screencastEnabled=true（kRDP 依赖 KWin screencast，而 rdp 通道恒定开启）。
+# X11 分支不做覆写，沿用这里的 false。
+cp /gemfield/kwinrc "$HOME/.config/kwinrc"
+
+# fcitx5 输入法
+cp /gemfield/.xinputrc "$HOME/.xinputrc"
+s6-setuidgid "$TORCHPOD_USER" ln -sfn /gemfield/dictionaries "$HOME/.local/share/fcitx5/pinyin/dictionaries"
+
+# 以上文件由 root 写入，这里统一归还给用户
+chown "$TORCHPOD_USER:$TORCHPOD_USER" "$HOME/.face.icon"
+chown -R "$TORCHPOD_USER:$TORCHPOD_USER" "$HOME/.config" "$HOME/Desktop" "$HOME/.local"
+
+# TorchPod 自定义初始化（用户级）
+s6-setuidgid "$TORCHPOD_USER" /gemfield/torchpod_init.sh
+
+# 欢迎语
+if ! grep -q "Welcome to TorchPod" /etc/bash.bashrc; then
+    echo "echo \"Welcome to TorchPod $TORCHPOD_VER (跨平台的容器化开发环境)...\"" >> /etc/bash.bashrc
+fi
+
+echo "NOTE: desktop init succeeded."

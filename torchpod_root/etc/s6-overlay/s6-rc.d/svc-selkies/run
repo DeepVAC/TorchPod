@@ -1,0 +1,119 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# selkies：WebRTC 远程桌面服务端。
+#
+# 这是 TorchPod 移植 3bb(webtop) 架构后改动最大的服务。
+#
+# === Wayland 分支（默认，对齐 3bb）===
+# selkies 2.3 自带 pixelflux headless 合成器（--wayland），它自己就是外层合成器：
+#   wayland-1  ← pixelflux 抓屏 + 编码（WebRTC 推流在这一层）
+#   wayland-0  ← kwin_wayland 嵌套在 wayland-1 上，KDE 应用跑这里
+# selkies 会自动探测 XDG_RUNTIME_DIR 里的嵌套合成器 socket，把输入与剪贴板
+# 路由到 wayland-0（--app-wayland-display 留空即自动探测），抓屏留在 wayland-1。
+# 这与 3bb 日志里的行为完全一致：
+#   "Wayland app compositor 'wayland-0' (auto-detected); routing input + clipboard
+#    there, capture stays on 'wayland-1'."
+#
+# === X11 分支（保留，靠 PROTOCOL=x11 切换）===
+# 走 Xvfb/Xorg 的帧缓冲抓屏，与旧版行为一致。
+#
+# 依赖图（s6-rc）：
+#   init-services → svc-nginx → svc-selkies → svc-de
+# svc-de 阻塞等 wayland-1 socket 出现后才拉起 KWin，所以这里不需要
+# 旧版那套 s6-svwait + pgrep kwin_x11 的手工等待。
+
+set -eu
+set -o pipefail
+
+wayland="$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo false)"
+
+export XCURSOR_THEME=breeze
+SELKIES_PORT="${SELKIES_PORT:-8082}"
+
+# ---- 默认音频 sink（对齐 3bb 的 svc-selkies）----
+# selkies 的 pcmflux 需要一个可抓取的 sink。3bb 用 pulseaudio 的 null-sink，
+# TorchPod 用 pipewire-pulse，同样的 pactl 接口。
+if [ ! -f /dev/shm/audio.lock ]; then
+    for _ in $(seq 1 20); do
+        if s6-setuidgid "$TORCHPOD_USER" with-contenv pactl info >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+    done
+    if s6-setuidgid "$TORCHPOD_USER" with-contenv pactl \
+        load-module module-null-sink sink_name="output" \
+        sink_properties=device.description="output" >/dev/null 2>&1 \
+       && s6-setuidgid "$TORCHPOD_USER" with-contenv pactl \
+        load-module module-null-sink sink_name="input" \
+        sink_properties=device.description="input" >/dev/null 2>&1; then
+        touch /dev/shm/audio.lock
+        echo "GEMFIELD: audio null sinks created."
+    else
+        echo "GEMFIELD WARN: pipewire-pulse not ready or sink creation failed, starting without audio sinks."
+    fi
+fi
+
+# ---- 组装参数 ----
+args=(
+    --addr=127.0.0.1
+    --port="${SELKIES_PORT}"
+    --audio-enabled=true
+    --enable-clipboard=true
+    --ui-title="${SELKIES_UI_TITLE:-TorchPod}"
+)
+
+if [[ "${wayland}" == "true" ]]; then
+    # Wayland headless 合成器。--wayland-socket-index=-1 让 pixelflux 从 wayland-1
+    # 起找第一个空闲号，把 wayland-0 留给嵌套的 KWin。
+    args+=(--wayland --wayland-socket-index=-1)
+
+    # 嵌套合成器（KWin 的 wayland-0）由 svc-de 拉起；这里留空让 selkies 自动探测。
+    # 显式指定时用 SELKIES_APP_WAYLAND_DISPLAY 覆盖。
+    if [[ -n ${SELKIES_APP_WAYLAND_DISPLAY:-} ]]; then
+        args+=(--app-wayland-display="${SELKIES_APP_WAYLAND_DISPLAY}")
+    fi
+
+    # KWin 嵌套在 pixelflux 上，窗口由 KWin 自己管，不需要 selkies 的内置 WM。
+    # 若用户想用 selkies 自带 WM（--wm，会自己跑 Xwayland），显式打开。
+    if [[ "${SELKIES_WM:-false}" == "true" ]]; then
+        args+=(--wm)
+    fi
+else
+    # X11 分支：抓 Xvfb/Xorg 的帧缓冲
+    export WEB_DISPLAY="${WEB_DISPLAY:-:11}"
+    args+=(--addr=127.0.0.1)
+
+    # 等 X socket 建好（svc-xorg 已在依赖图上游，但 socket 可能还没出现）
+    x_socket="/tmp/.X11-unix/X${WEB_DISPLAY#:}"
+    for _ in $(seq 1 60); do
+        [[ -S "${x_socket}" ]] && break
+        sleep 1
+    done
+    if [[ ! -S "${x_socket}" ]]; then
+        echo "GEMFIELD ERROR: X socket ${x_socket} is not ready."
+        exit 1
+    fi
+fi
+
+# 认证：凭证已由 init-selkies-config 写进 container_environment，
+# 这里只需把开关传下去，密码不出现在命令行里。
+if [[ "${SELKIES_BASIC_AUTH:-true}" == "true" ]]; then
+    args+=(--enable-basic-auth=true)
+else
+    args+=(--enable-basic-auth=false)
+fi
+
+# 用户可覆盖的编码 / 帧率 / 画质参数（与 3bb 的环境变量命名对齐）
+[[ -n ${SELKIES_ENCODER:-} ]]           && args+=(--encoder="${SELKIES_ENCODER}")
+[[ -n ${SELKIES_FRAMERATE:-} ]]         && args+=(--framerate="${SELKIES_FRAMERATE}")
+[[ -n ${SELKIES_VIDEO_CRF:-} ]]         && args+=(--video-crf="${SELKIES_VIDEO_CRF}")
+[[ -n ${SELKIES_VIDEO_BITRATE:-} ]]     && args+=(--video-bitrate="${SELKIES_VIDEO_BITRATE}")
+[[ -n ${SELKIES_RATE_CONTROL_MODE:-} ]] && args+=(--rate-control-mode="${SELKIES_RATE_CONTROL_MODE}")
+[[ -n ${SELKIES_MANUAL_RESOLUTION:-} ]] && args+=(--manual-resolution="${SELKIES_MANUAL_RESOLUTION}")
+
+echo "GEMFIELD: start selkies (${wayland:+wayland}${wayland:+/}x11 capture) on 127.0.0.1:${SELKIES_PORT}, basic-auth=${SELKIES_BASIC_AUTH:-true}..."
+
+# 只监听 127.0.0.1，外部访问统一由 svc-nginx 反代，避免把 8082 直接暴露出去
+exec s6-setuidgid "$TORCHPOD_USER" \
+    env DISPLAY="${WEB_DISPLAY:-:1}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    /usr/local/bin/selkies "${args[@]}"

@@ -1,22 +1,156 @@
 name: Docker Image CI
+
+# 多架构（linux/amd64 + linux/arm64）镜像构建与推送。
+#
+# === 本文件修复记录（2026-12-07）===
+# 原版本无法工作，存在 4 个问题：
+#   1. `cd docker/torchpod/` —— 该目录不存在，且 build_image.sh 也不存在
+#   2. `::set-output` 已被 GitHub Actions 弃用（2022-10 禁用），必须改用 $GITHUB_OUTPUT
+#   3. `docker push gemfield/torchpod` 不带 tag，DockerHub 上不存在 :latest 之外的隐式引用
+#   4. 只构建宿主机构架（amd64），无法产出 arm64
+#
+# 现改为 buildx + QEMU 模拟，与仓库根目录的 build-multiarch.sh 等价：
+# 本地手动构建用脚本，CI 用本 workflow，两者产出一致的 multi-arch manifest。
+
 on:
   push:
-    branches: 
+    branches:
       - 'gemfield/**'
+  # 允许在 Actions 页面手动触发，可指定标签
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '镜像标签（留空则用分支名+sha）'
+        required: false
+        default: ''
+      push:
+        description: '是否推送到 registry'
+        type: boolean
+        required: false
+        default: true
+
+env:
+  IMAGE: gemfield/torchpod
+  PLATFORMS: linux/amd64,linux/arm64
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
     steps:
-    - name: Get short SHA
-      id: gemfield
-      run: echo "::set-output name=sha8::$(echo ${GITHUB_SHA} | cut -c1-8)"
-    - uses: actions/checkout@v2
-    - name: Login to DockerHub
-      uses: docker/login-action@v1 
-      with:
-        username: ${{ secrets.HUB_USERNAME }}
-        password: ${{ secrets.HUB_TOKEN }}
-    - name: Build the torchpod base image
-      run: cd docker/torchpod/ && bash build_image.sh standard && bash build_image.sh pro
-    - name: Push Docker image
-      run: docker push gemfield/torchpod
+      # ---- 1. checkout ----
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---- 2. 计算标签 ----
+      # 标签策略：
+      #   手动触发且填了 tag  → 直接用
+      #   分支为 gemfield/xxx  → gemfield-xxx-<sha8>（分支名里的 / 换成 -）
+      #   其它                 → <sha8>
+      # 始终额外打一个 :latest（仅 push 时）
+      - name: Compute tags
+        id: meta
+        run: |
+          set -euo pipefail
+          sha8="$(echo "${GITHUB_SHA}" | cut -c1-8)"
+          branch="${GITHUB_REF#refs/heads/}"
+
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            primary="${{ inputs.tag }}"
+          elif [[ "${branch}" == gemfield/* ]]; then
+            primary="gemfield-${branch#gemfield/}-${sha8}"
+            primary="${primary//\//-}"
+          else
+            primary="${sha8}"
+          fi
+
+          {
+            echo "primary=${primary}"
+            echo "sha8=${sha8}"
+          } >> "$GITHUB_OUTPUT"
+          echo "primary tag: ${primary}"
+
+      # ---- 3. QEMU 模拟（arm64 构建必需）----
+      # GitHub 的 ubuntu-latest runner 是 x86_64，buildx 要产出 arm64 镜像
+      # 必须靠 binfmt_misc + qemu-user-static 模拟执行 arm64 二进制。
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      # ---- 4. buildx ----
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ---- 5. 登录 DockerHub ----
+      # 仅在需要推送时登录；HUB_USERNAME / HUB_TOKEN 需在仓库
+      # Settings → Secrets and variables → Actions 里配置。
+      - name: Login to DockerHub
+        if: ${{ inputs.push != false }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.HUB_USERNAME }}
+          password: ${{ secrets.HUB_TOKEN }}
+
+      # ---- 6. 构建并推送 ----
+      # --push 直接把 multi-arch manifest 推到 registry；
+      # 多架构镜像不能用 --load（Docker 限制），只能推 registry。
+      - name: Build and push
+        if: ${{ inputs.push != false }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.primary }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ---- 7. 只构建不推送（手动触发且取消勾选 push 时）----
+      # 注意：build-push-action 在 push=false 时不指定 outputs，
+      # 多架构产物只会留在 builder 缓存里，用于验证 Dockerfile 能否在
+      # 两种架构下都构建通过，不会污染 registry。
+      - name: Build only (no push)
+        if: ${{ inputs.push == false }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          push: false
+          cache-from: type=gha
+
+      # ---- 8. 验证 manifest ----
+      - name: Inspect manifest
+        if: ${{ inputs.push != false }}
+        run: |
+          docker buildx imagetools inspect \
+            "${{ env.IMAGE }}:${{ steps.meta.outputs.primary }}"
+
+      # ---- 9. 汇总 ----
+      - name: Summary
+        run: |
+          {
+            echo "### 镜像构建完成"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 镜像 | \`${{ env.IMAGE }}\` |"
+            echo "| 标签 | \`${{ steps.meta.outputs.primary }}\`, \`latest\` |"
+            echo "| 平台 | \`${{ env.PLATFORMS }}\` |"
+            echo "| 推送 | ${{ inputs.push != false }} |"
+            echo
+            echo "拉取（自动按宿主机架构）："
+            echo '```bash'
+            echo "docker pull ${{ env.IMAGE }}:${{ steps.meta.outputs.primary }}"
+            echo '```'
+            echo "显式指定架构："
+            echo '```bash'
+            echo "docker pull --platform linux/amd64 ${{ env.IMAGE }}:${{ steps.meta.outputs.primary }}"
+            echo "docker pull --platform linux/arm64 ${{ env.IMAGE }}:${{ steps.meta.outputs.primary }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

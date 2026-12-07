@@ -1,0 +1,42 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# svc-xrdp：RDP 服务端，监听 3389。
+#
+# 画面由 Xorg 的 xorgxrdp 模块直接推送，不依赖 KWin screencast 插件，
+# 因此绕开了 kRDP 在本镜像里「插件加载失败 → 捕获流为空 → 黑屏/段错误」的问题。
+#
+# X11 分支专用（PROTOCOL=x11）。Wayland 分支的 RDP 走 svc-krdp。
+# s6-rc 依赖图保证 svc-xrdp-sesman 已 active，不需要旧版那套 s6-svwait。
+
+set -eu
+set -o pipefail
+
+wayland="$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo false)"
+
+if [[ "${wayland}" == "true" ]]; then
+    echo "GEMFIELD: PROTOCOL=wayland, use kRDP instead of xrdp."
+    exec sleep infinity
+fi
+
+# 证书由 init-x11 阶段生成；这里只做兜底检查，缺了就现场自签一张，
+# 否则 xrdp 会在 TLS 握手阶段直接拒绝连接。
+if [[ ! -s /etc/xrdp/cert.pem || ! -s /etc/xrdp/key.pem ]]; then
+    echo "GEMFIELD WARN: /etc/xrdp/cert.pem or key.pem missing, generate a self-signed one."
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+        -keyout /etc/xrdp/key.pem \
+        -out /etc/xrdp/cert.pem \
+        -subj "/CN=torchpod" >/dev/null 2>&1
+    chown root:xrdp /etc/xrdp/key.pem 2>/dev/null || true
+    chmod 640 /etc/xrdp/key.pem
+fi
+
+# 3389 被 krdp 占用时 xrdp 会启动失败并反复重启。
+# krdp 服务在 PROTOCOL=x11 下已经空转，这里再确认一次端口确实空着。
+if ss -lnt 2>/dev/null | grep -q ':3389 '; then
+    echo "GEMFIELD ERROR: port 3389 is already in use:"
+    ss -lntp 2>/dev/null | grep ':3389 ' || true
+    exit 1
+fi
+
+echo "GEMFIELD: start xrdp on 0.0.0.0:3389..."
+exec /usr/sbin/xrdp --nodaemon

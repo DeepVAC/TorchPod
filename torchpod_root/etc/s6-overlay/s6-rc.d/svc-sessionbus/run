@@ -1,0 +1,34 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# 地址固定的 session bus。
+#
+# 这是 TorchPod 相对 3bb 的一个设计差异：3bb 用 dbus-run-session 为整条会话
+# 拉一个临时 bus（地址随机，进程退出即销毁），而 TorchPod 额外提供一个
+# 「地址固定」的 session bus（unix:path=${XDG_RUNTIME_DIR}/bus），好处是：
+#   - 各 s6 服务（pipewire / wireplumber / kwin / plasmashell / krdp）能共享同一个 bus
+#   - 容器重启后地址不变，外部调试工具（busctl / dbus-send）可以直接连
+#   - svc-de 里的 KDE 会话可以用 --address 复用它，不必再套一层 dbus-run-session
+# Plasma 6 的桌面组件是 systemd user unit，这里由 s6 顶替编排。
+
+set -eu
+set -o pipefail
+
+rm -f "${XDG_RUNTIME_DIR}/bus"
+
+# dbus-daemon 会把自己的环境传给「按 D-Bus 激活」的服务（xdg-desktop-portal 就是其中之一）。
+# init-services 已经把 XDG_CURRENT_DESKTOP / XDG_SESSION_TYPE 写进 container_environment，
+# 这里再显式兜底一次：万一依赖图调整导致本服务早于 init-services，也不会让 portal
+# fallback 到 GTK 后端（那会让 KWin screencast / kRDP 拿不到视频流）。
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-KDE}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-KDE}"
+export XDG_MENU_PREFIX="${XDG_MENU_PREFIX:-plasma-}"
+if [[ "$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo true)" == "true" ]]; then
+    export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+else
+    export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
+fi
+
+echo "GEMFIELD: start session dbus at unix:path=${XDG_RUNTIME_DIR}/bus"
+exec s6-setuidgid "$TORCHPOD_USER" \
+    /usr/bin/dbus-daemon --session --nofork \
+    --address="unix:path=${XDG_RUNTIME_DIR}/bus"

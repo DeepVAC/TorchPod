@@ -1,0 +1,40 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init：Wayland 分支的准备。
+#
+# 对应 3bb(webtop) 的 PIXELFLUX_WAYLAND=true 路径。Wayland 路线下：
+#   - selkies 自带 pixelflux headless 合成器监听 wayland-1（抓屏 + 编码）
+#   - kwin_wayland 作为嵌套合成器跑在 wayland-1 上，提供 wayland-0 + XWayland :1
+#   - KDE 应用跑在 wayland-0 上，输入/剪贴板由 selkies 注入到 wayland-0
+# 镜像 ENV 里预设的 WAYLAND_DISPLAY=wayland-0 / QT_QPA_PLATFORM=wayland 正是为此。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+if [[ "${PROTOCOL,,}" != "wayland" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, skip wayland init."
+    exit 0
+fi
+
+echo "GEMFIELD: init wayland desktop..."
+
+# XWayland 的 socket 由 /defaults/kwin-xwayland.py 预建，display 号固定为 :1。
+# 这里清理上一轮残留，否则 python 脚本 bind 会 EADDRINUSE。
+rm -f /tmp/.X${XWAYLAND_DISPLAY_NUM:-1}-lock "/tmp/.X11-unix/X${XWAYLAND_DISPLAY_NUM:-1}" 2>/dev/null || true
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+# 上一轮残留的 wayland socket / lock 会让合成器直接退出
+rm -f "${XDG_RUNTIME_DIR}"/wayland-* "${XDG_RUNTIME_DIR}"/wayland-*.lock 2>/dev/null || true
+
+# KWin 的 cursor theme：嵌套在 pixelflux 上时若主题缺失会刷 "Failed to load cursor theme"
+if [ ! -f "$HOME/.config/kcminputrc" ]; then
+    s6-setuidgid "$TORCHPOD_USER" kwriteconfig6 \
+        --file "$HOME/.config/kcminputrc" --group Mouse --key cursorTheme breeze_cursors
+    s6-setuidgid "$TORCHPOD_USER" kwriteconfig6 \
+        --file "$HOME/.config/kcminputrc" --group Mouse --key cursorSize 24
+fi
+
+echo "GEMFIELD: wayland init done (capture=wayland-1, session=wayland-0, XWayland=:${XWAYLAND_DISPLAY_NUM:-1})."

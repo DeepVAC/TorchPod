@@ -1,0 +1,249 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# svc-krdp：Wayland 分支的 RDP 服务端（krdpserver），监听 3389。
+#
+# 与 svc-xrdp 互斥：PROTOCOL=wayland 时用本服务，PROTOCOL=x11 时用 svc-xrdp。
+#
+# === 前置条件 ===
+#   1. KWin 的 zkde_screencast_unstable_v1 已注册（kwinrc 的 Plugins/screencastEnabled=true）
+#   2. 容器能打开 DRM render node，即 docker run --device /dev/dri
+#   两者缺一，krdpserver 能起来、客户端能认证、caps 也能协商到 107，但拿不到视频流，
+#   表现为连上 20ms 内就断。预检 2 会打印明确告警。
+#   3. 默认的 portal 路径（KRDP_USE_PORTAL=true）还需要 session bus 上有
+#      xdg-desktop-portal + KDE 后端，以及本脚本自动写入的 kde-authorized 预授权。
+#      缺预授权的表现是 krdc 黑屏（不是断开），详见下面 portal 预授权段。
+#      KRDP_USE_PORTAL=false 走的 plasma 路径不需要这些，但键鼠无法注入。
+#
+# === 关于 H.264（此前结论已被实测推翻）===
+#   早期怀疑「客户端必须在同一个 capset 里同时支持 AVC 与 YUV420，否则服务端直接
+#   close 会话」。2026-12-06 实测证明这**不是**本次故障原因：krdc 与服务端 caps
+#   正常协商到 RDPGFX_CAPVERSION_107（AVC:true YUV420:true），真正卡住的是抓屏。
+#   这段说明保留仅为记录排查历史，不要据此去改客户端参数。
+
+set -eu
+set -o pipefail
+
+wayland="$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo false)"
+
+if [[ "${wayland}" != "true" ]]; then
+    echo "GEMFIELD: PROTOCOL=${PROTOCOL}, use xrdp instead of kRDP."
+    exec sleep infinity
+fi
+
+# krdpserver 串流的是「已经跑起来」的完整桌面会话。
+# s6-rc 依赖图保证 svc-de 已 active，但 plasmashell 注册到 session bus 还要时间，
+# 等它真正注册后再拉起，否则虚拟显示器建不出来，RDP 客户端一连就断。
+plasmashell_name="org.kde.plasmashell"
+bus_registered=0
+for _ in $(seq 1 90); do
+    if s6-setuidgid "$TORCHPOD_USER" dbus-send --session --print-reply \
+        --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner string:"${plasmashell_name}" 2>/dev/null \
+        | grep -q "boolean true"; then
+        bus_registered=1
+        break
+    fi
+    sleep 1
+done
+if [[ "${bus_registered}" != 1 ]]; then
+    echo "GEMFIELD ERROR: ${plasmashell_name} did not register on the session bus."
+    exit 1
+fi
+
+# krdpserver 强制要求 TLS 证书（日志：A valid TLS certificate and key is required
+# for the server to run!）。这里首次启动时自签一张，供 RDP 连接使用。
+cert_dir="${TORCHPOD_HOME}/.config/krdp"
+if [[ ! -s "${cert_dir}/server.crt" || ! -s "${cert_dir}/server.key" ]]; then
+    echo "GEMFIELD: generate self-signed TLS cert for kRDP..."
+    mkdir -p "${cert_dir}"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+        -keyout "${cert_dir}/server.key" \
+        -out "${cert_dir}/server.crt" \
+        -subj "/CN=torchpod" >/dev/null 2>&1
+    chown -R "$TORCHPOD_USER:$TORCHPOD_USER" "${cert_dir}"
+    chmod 600 "${cert_dir}/server.key"
+fi
+
+capture_mode="${KRDP_CAPTURE_MODE:-monitor}"
+if [[ "${capture_mode}" == "virtual" ]]; then
+    # --virtual-monitor 在合成与 screencast 插件都正常时可用，不再崩溃。
+    # 早期记录的 exit 139 段错误根源是合成器与 screencast 插件都没开（没有 /dev/dri），
+    # 与虚拟显示器本身无关。注意：默认的 --monitor 0 才是实测 krdc 稳定可用的模式。
+    capture_args=(--virtual-monitor "${SCR_WIDTH}x${SCR_HEIGHT}@1")
+else
+    capture_args=(--monitor 0)
+fi
+
+# ---- 预检 1：KWin 的 screencast 接口是否注册 ----
+# 缺失时 krdpserver 能起来、客户端也能认证，但拿不到视频流，表现为连上就断。
+if command -v wayland-info >/dev/null 2>&1; then
+    if s6-setuidgid "$TORCHPOD_USER" env \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+        wayland-info 2>/dev/null | grep -q "zkde_screencast_unstable_v1"; then
+        echo "GEMFIELD: KWin screencast interface (zkde_screencast_unstable_v1) is available."
+    else
+        echo "GEMFIELD WARN: zkde_screencast_unstable_v1 is NOT registered by KWin."
+        echo "GEMFIELD WARN:   检查 kwinrc 的 Compositing/Enabled=true 与 Plugins/screencastEnabled=true"
+        echo "GEMFIELD WARN:   （startwm_wayland.sh 启动时会写入）。"
+    fi
+fi
+
+# ---- 预检 2：容器能否拿到 DRM render node（决定 screencast 能否被批准）----
+# KWin ≤ 6.8 的 screencastmanager.cpp 里，streamWindow / streamVirtualOutput /
+# streamWaylandOutput 三条路径都会先过：
+#     isSupportedCompositingType() -> backend->compositingType() == OpenGLCompositing
+# 不满足就 sendFailed("Unsupported compositing type")，krdp 永远拿不到 PipeWire 节点，
+# 客户端认证成功、caps 也协商成功，但 20ms 内必然断连。
+#
+# === 决定性结论（2026-12-06 实测）===
+# 拿到 OpenGLCompositing 的唯一硬条件是容器能打开 DRM render node，也就是
+# `docker run --device /dev/dri`。实测成功的容器日志：
+#     [Wayland] Renderer: GL on /dev/dri/renderD128.
+#     kpipewire_dmabuf_logging: eglChooseConfig returned this many configs: 1
+#     org.kde.krdp: Video stream initialized
+#     org.kde.krdp: Started Plasma session
+#
+# 注意：**不要**用「wayland-0 是否通告 linux-dmabuf」当判据——实测能正常工作的容器
+# 其 wayland-0 并不通告 linux-dmabuf（外层 pixelflux 只给 wl_shm），旧判据会误报。
+# 真正决定成败的是 /dev/dri/renderD* 是否存在。
+if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+    echo "GEMFIELD ERROR: 容器内没有 /dev/dri/renderD*，KWin 只能走 QPainter。"
+    echo "GEMFIELD ERROR:   KWin <= 6.8 的 screencast 插件要求 OpenGLCompositing，"
+    echo "GEMFIELD ERROR:   所有抓屏请求会被拒绝：failed(\"Unsupported compositing type\")。"
+    echo "GEMFIELD ERROR:   RDP 客户端会认证成功、caps 协商也成功，但 20ms 内必然断连。"
+    echo "GEMFIELD ERROR:   修复：docker run 时加 --device /dev/dri（宿主机需有 GPU）。"
+    echo "GEMFIELD ERROR:   若宿主机无 GPU，请改用 PROTOCOL=x11 走 xrdp 通道。"
+    echo "GEMFIELD ERROR:   复现验证：WAYLAND_DEBUG=1 跑 krdpserver 可见 stream_virtual_output 后紧跟 failed。"
+else
+    echo "GEMFIELD: DRM render node 已就绪: $(ls /dev/dri/renderD* | tr '\n' ' ')"
+fi
+
+# 默认走 xdg-desktop-portal（XDP）抓屏 + 输入注入。
+#
+# === 为什么默认是 portal 而不是 --plasma（2026-12-06 实测）===
+# --plasma 走 KWin 私有协议，视频链路正常，但**键鼠无法注入**。根因不是「该路径未实现」
+# （早期结论，已推翻），而是 krdp 6.6.4 的 plasma 实现存在缺陷：
+#
+#   1. 上游源码 PlasmaScreencastV1Session 确实创建了 FakeInput 并走 fake_input 请求
+#      （pointer_motion_absolute / button / axis / keyboard_key），WAYLAND_DEBUG 实测
+#      bind 成功且请求在发出（288 次 pointer_motion_absolute + 36 次 button）。
+#   2. 但 krdp 6.6.4 **从不调用 fake_input 的 authenticate 请求**（日志里穷举该对象
+#      只有 button 与 pointer_motion_absolute 两种请求）。二进制里也没有
+#      authenticate 的参数字面量 "krdpserver"（6.8.1 源码里是
+#      authenticate(QStringLiteral("krdpserver"), QString())），构造函数反汇编显示
+#      initialize() 之后无后续调用。
+#   3. KWin 6.6.7 的每个 fake_input 请求处理函数开头都有认证闸（libkwin.so 导出
+#      KWin::FakeInputDevice::setAuthenticated），未认证直接 return，**不打任何日志**。
+#      所以事件发出去了却被静默丢弃 —— 表现为「画面正常、输入毫无反应、日志零报错」。
+#   4. 附带第二个 bug：libKRdp 未导入任何 wl_fixed_* 函数，pointer_motion_absolute
+#      直接把整数像素当 wl_fixed 发（0.36328125×256=93、6.64453125×256=1701，正是
+#      1920x1080 的真实像素），KWin 解析时除以 256，指针被压到左上角约 7.5×4.2 像素。
+#      即使补上 authenticate，鼠标仍会卡在左上角。
+#   5. 键盘事件压根没到 fake_input（keyboard_key 计数为 0）：6.6.4 的键盘分支依赖自建
+#      Xkb 类从 wl_seat 取 keymap，在 KWin 嵌套于 selkies pixelflux 的环境下拿不到
+#      有效 keymap。
+# 上游在 6.8.2 用「PlasmaScreencastSession: Port to libei」一并修掉：整个 fake_input +
+# 自建 Xkb 实现被删除，改用 EIS（org.kde.KWin.EIS.RemoteDesktop.connectToEIS）。
+#
+# portal 路径正是走 EIS 注入键鼠，绕开上面全部问题，实测 krdc 画面与键鼠均正常。
+# KRDP_USE_PORTAL=false 可退回 --plasma（仅视频、键鼠不可用，保留作排查对照）。
+#
+# === 两条路径共同的已知限制：浏览器 resize 会锁死 krdc ===
+# 浏览器（selkies）一 resize，krdc 就锁死，portal 与 plasma 表现完全一致：
+#     rdpgfx_server_handle_messages: WTSVirtualChannelRead failed
+#     rdpgfx_server_thread_func failed with error 1359
+# 根因不在抓屏路径，而在 krdpserver 无法处理抓屏源的分辨率突变：RDP 在 caps 协商
+# 阶段（Selected caps: RDPGFX_CAPVERSION_107）就定死了 surface 尺寸，源端尺寸一变，
+# rdpgfx 通道线程直接挂掉，会话锁死，画面与输入同时失效。
+#
+# === 动态分辨率：当前版本做不到（2026-12-06 实测）===
+# krdp 6.6.4 / KWin 6.6.7 下，krdc 画面尺寸固定，无法跟随客户端窗口。
+# libKRdp 里确实有 AbstractSession::setSize(QSize) 与 VideoStream::performReset(QSize)，
+# 且 libfreerdp-server3 完整实现了 MS-RDPEDISP（disp_server_context_new 等），
+# 但这条 resize 链路只能作用在**虚拟输出**上，而虚拟输出在当前版本建不出来：
+#   --virtual-monitor + portal  → Could not start screencast session, error code 2
+#                                 （portal 不认虚拟显示器，日志可见仍走
+#                                   Initializing Freedesktop Portal Session）
+#   --virtual-monitor + plasma  → kscreen-doctor 只有 1 个输出，虚拟输出未创建，
+#                                 Video stream initialized 后 20s BIO_read retries exceeded
+# 虚拟输出 + 动态分辨率跟随客户端是 Plasma 6.8 才有的能力，同一版本 6.8.2 还有
+# 「VideoStream: Start from the client's requested desktop size」。
+# Ubuntu 26.04 源内最高仅 kwin 6.6.7 / krdp 6.6.4；26.10 是 6.7.5，Debian sid 是 6.7.4，
+# 均无 libei 修复。apt 渠道只有 KDE neon 提供 krdp 6.8.4，但 neon 只有
+# noble/jammy/focal/bionic（无 resolute），且其 krdp 6.8.4 依赖 Qt 6.12 + KF6 6.32 +
+# libei 1.6，与本镜像 Qt 6.10 / KF6 6.24 / libei 1.5 ABI 不兼容。
+use_portal="${KRDP_USE_PORTAL:-true}"
+session_args=(--plasma)
+if [[ "${use_portal}" == "true" ]]; then
+    session_args=()
+    echo "GEMFIELD: using xdg-desktop-portal (XDP) screencast instead of Plasma protocol."
+
+    # ---- portal 预授权（必需，否则 krdc 黑屏）----
+    # portal-kde 的 RemoteDesktop 会弹交互式授权框（选屏幕 + 授权键鼠）。无头容器里
+    # 没人点，portal 会话永远建不起来，krdpserver 约 8s 后放弃：
+    #     xdp-kde-remotedesktop: MegaAuth: Failed to lookup permissions: "No entry for remote-desktop"
+    #     org.kde.krdp: Unable to check file descriptor
+    #     org.kde.krdp: No portal session to close (session was never created)
+    # 表现为 krdc 连上后黑屏、键鼠无响应。
+    #
+    # KDE 的 MegaAuth 机制（Plasma 6.3+）会在 kde-authorized 表里查预授权，命中 yes
+    # 就跳过弹窗 —— 专为 headless 设计。这里在启动 krdpserver 前把它写好。
+    #
+    # === 判据（2026-12-06 实测，勿再误判）===
+    #   成功唯一标志：org.kde.krdp: Started Freedesktop Portal session
+    #   注意 `Unable to check file descriptor` **不能**当失败判据：预授权命中后，
+    #   会话正常结束时它照样会出现一次。成败只看有没有 Started ... Portal session。
+    #
+    # === 权限库结构（踩过的坑）===
+    #   ~/.local/share/flatpak/db 必须是**目录**（每张表一个文件）。建成普通文件会让
+    #   xdg-permission-store 报 `Unable to load db file ... mmap() failed: No such device`，
+    #   写入时报 `Not a directory`。下面做一次自愈。
+    perm_db="${TORCHPOD_HOME}/.local/share/flatpak/db"
+    if [[ -e "${perm_db}" && ! -d "${perm_db}" ]]; then
+        echo "GEMFIELD WARN: ${perm_db} 不是目录（应为目录），移除后重建。"
+        rm -f "${perm_db}"
+    fi
+    mkdir -p "${perm_db}"
+    chown "$TORCHPOD_USER:$TORCHPOD_USER" "${perm_db}" 2>/dev/null || true
+
+    # 镜像里没有 flatpak CLI，用 gdbus 直接调 PermissionStore 的 SetPermission。
+    # app_id 在不同版本/来源下命名不一致，三条都写最稳：
+    #   org.kde.krdp-server —— krdpserver 自身注册时用的名字
+    #   org.kde.krdpserver  —— KDE 官方文档里的写法
+    #   ""                  —— 空 app_id，portal-kde 明确支持用作宿主应用兜底
+    # 权限值必须是字符串数组 ["yes"]，命中后 MegaAuth 直接放行。
+    ps_dest="org.freedesktop.impl.portal.PermissionStore"
+    ps_path="/org/freedesktop/impl/portal/PermissionStore"
+    ps_iface="org.freedesktop.impl.portal.PermissionStore"
+    auth_ok=0
+    for app_id in "org.kde.krdp-server" "org.kde.krdpserver" ""; do
+        if s6-setuidgid "$TORCHPOD_USER" gdbus call --session \
+            --dest "$ps_dest" --object-path "$ps_path" \
+            --method "${ps_iface}.SetPermission" \
+            kde-authorized true remote-desktop "$app_id" '["yes"]' >/dev/null 2>&1; then
+            auth_ok=$((auth_ok + 1))
+        else
+            echo "GEMFIELD WARN: 写入 portal 预授权失败 (app_id='${app_id}')。"
+        fi
+    done
+    if [[ "${auth_ok}" -gt 0 ]]; then
+        echo "GEMFIELD: portal 预授权已写入 kde-authorized/remote-desktop（${auth_ok}/3 条）。"
+    else
+        echo "GEMFIELD ERROR: portal 预授权全部写入失败，krdc 很可能黑屏。"
+        echo "GEMFIELD ERROR:   排查：session bus 上是否有 ${ps_dest}；"
+        echo "GEMFIELD ERROR:   ${perm_db} 是否为目录且对 ${TORCHPOD_USER} 可写。"
+    fi
+fi
+
+echo "GEMFIELD: start krdpserver on 0.0.0.0:3389 (capture=${capture_mode}, portal=${use_portal})..."
+echo "GEMFIELD: NOTE 若客户端认证成功但立刻断开，看服务端日志有没有 'Selected caps: RDPGFX_CAPVERSION_10x'："
+echo "GEMFIELD:      有 → 协议层正常，问题在抓屏（见上面 ERROR）；无 → 客户端未完成 drdynvc 握手。"
+exec s6-setuidgid "$TORCHPOD_USER" /usr/bin/krdpserver \
+    --username "$TORCHPOD_USER" \
+    --password "$TORCHPOD_PASSWORD" \
+    --address 0.0.0.0 \
+    --port 3389 \
+    --certificate "${cert_dir}/server.crt" \
+    --certificate-key "${cert_dir}/server.key" \
+    "${capture_args[@]}" \
+    "${session_args[@]}"

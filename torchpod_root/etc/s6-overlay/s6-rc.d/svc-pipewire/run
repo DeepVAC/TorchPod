@@ -1,0 +1,27 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# PipeWire 音频服务。
+#
+# 与 3bb(webtop) 的差异：3bb 用独立的 pulseaudio 服务（svc-pulseaudio），
+# TorchPod 保留 PipeWire 栈——它是 KDE 6 的原生音频后端，且 pipewire-pulse
+# 提供 PulseAudio 兼容层，pactl / 依赖 libpulse 的应用照常可用。
+# 3bb 侧与之对应的能力（给 selkies 建 null sink）由 init-selkies-config + svc-selkies 负责。
+
+set -eu
+set -o pipefail
+
+# s6-rc 的依赖图只保证 svc-sessionbus 的 run 脚本已起，不保证 socket 已建好。
+# PipeWire 的 mod.portal / mod.jackdbus-detect 会立刻连 bus，抢跑会报
+# "Failed to connect to session bus" 后直接退出。
+bus_socket="${XDG_RUNTIME_DIR}/bus"
+for _ in $(seq 1 30); do
+    [[ -S "${bus_socket}" ]] && break
+    sleep 1
+done
+if [[ ! -S "${bus_socket}" ]]; then
+    echo "GEMFIELD ERROR: session bus socket ${bus_socket} is not ready."
+    exit 1
+fi
+
+echo "GEMFIELD: start pipewire..."
+exec s6-setuidgid "$TORCHPOD_USER" /usr/bin/pipewire

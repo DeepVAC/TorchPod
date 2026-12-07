@@ -1,0 +1,23 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# cron（对齐 3bb 的 svc-cron）。
+#
+# 3bb 的版本在没有任何 crontab 时 sleep infinity 占位；这里保持同样行为，
+# 避免 s6 因为服务「立刻退出」而反复重启。
+
+set -eu
+set -o pipefail
+
+if builtin command -v crontab >/dev/null 2>&1 \
+   && [[ -n "$(crontab -l -u "$TORCHPOD_USER" 2>/dev/null || true)" \
+      || -n "$(crontab -l -u root 2>/dev/null || true)" ]]; then
+    if [[ -f /usr/sbin/cron ]]; then
+        exec /usr/sbin/cron -f -L 5
+    else
+        echo "GEMFIELD: cron binary not found"
+        exec sleep infinity
+    fi
+else
+    echo "GEMFIELD: no crontab defined, cron idle."
+    exec sleep infinity
+fi

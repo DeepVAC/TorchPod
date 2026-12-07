@@ -1,0 +1,30 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# nginx：把 WEB_PORT（HTTP）/ WEB_HTTPS_PORT（HTTPS）反代到本机 selkies。
+#
+# 与旧版 nginx-web 服务脚本的差异：
+#   - 站点配置与证书已由 init-nginx 渲染好（s6-rc 依赖图保证顺序），这里只负责启动
+#   - 不再需要 s6-svwait / ss 轮询等 selkies —— 依赖图里 svc-selkies 是本服务的
+#     上游，s6-rc 保证它先进入 active 状态
+#
+# selkies 2.3 把 web 前端编译进了可执行文件（embedded 2038 files），没有独立的
+# 静态资源目录，所以整体反代即可，不需要像 3bb 那样区分
+# `alias /usr/share/selkies/web/` 和 `/api` 两个 location。
+
+set -eu
+set -o pipefail
+
+# 僵尸 nginx 清理（对齐 3bb 的 svc-nginx）
+if pgrep -f "[n]ginx:" >/dev/null; then
+    echo "GEMFIELD: zombie nginx detected, sending SIGTERM"
+    pkill -ef "[n]ginx:" || true
+    sleep 1
+    if pgrep -f "[n]ginx:" >/dev/null; then
+        echo "GEMFIELD: zombie nginx still active, sending SIGKILL"
+        pkill -9 -ef "[n]ginx:" || true
+        sleep 1
+    fi
+fi
+
+echo "GEMFIELD: start nginx..."
+exec /usr/sbin/nginx -g 'daemon off;'

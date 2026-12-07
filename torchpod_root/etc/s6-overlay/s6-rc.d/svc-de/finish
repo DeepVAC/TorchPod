@@ -1,0 +1,59 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# svc-de 的 finish 脚本：桌面会话退出时清理整棵进程树。
+#
+# 对应 3bb(webtop) 的 svc-de/finish，逻辑一致。
+# 没有它的话 svc-de 被重启时，KWin / plasmashell / XWayland 会变成孤儿进程
+# 继续占着 wayland-0 和 :1，新会话起来就撞号。
+
+PID_FILE="/de-pid"
+WAIT_SECONDS=5
+
+if [ ! -r "$PID_FILE" ]; then
+    exit 0
+fi
+PARENT_PID=$(cat "$PID_FILE")
+if [ -z "$PARENT_PID" ]; then
+    rm -f "$PID_FILE"
+    exit 0
+fi
+
+# 收集 de 的所有后代进程
+PIDS_TO_KILL=$(pstree -p "$PARENT_PID" 2>/dev/null \
+    | grep -o '([0-9]\+)' | grep -o '[0-9]\+' | grep -v "^${PARENT_PID}$" || true)
+
+if [ -z "$PIDS_TO_KILL" ]; then
+    echo "[svc-de/finish] No desktop processes found to terminate."
+else
+    echo "$PIDS_TO_KILL" | xargs --no-run-if-empty kill -TERM -- 2>/dev/null || true
+    echo "[svc-de/finish] Waiting up to ${WAIT_SECONDS}s for desktop processes to terminate..."
+    for ((i = 0; i < WAIT_SECONDS * 4; i++)); do
+        all_gone=1
+        for pid in $PIDS_TO_KILL; do
+            if kill -0 "$pid" 2>/dev/null; then
+                all_gone=0
+                break
+            fi
+        done
+        if [ "$all_gone" -eq 1 ]; then
+            echo "[svc-de/finish] All desktop processes terminated cleanly."
+            break
+        fi
+        sleep 0.25
+    done
+    if [ "$all_gone" -eq 0 ]; then
+        echo "[svc-de/finish] Timeout reached. Handing off to s6 for final termination."
+    fi
+fi
+
+# 清理残留的合成器 socket，否则下一轮 KWin / pixelflux 会因撞号直接退出
+rm -f "${XDG_RUNTIME_DIR}"/wayland-0 "${XDG_RUNTIME_DIR}"/wayland-0.lock 2>/dev/null || true
+rm -f "/tmp/.X11-unix/X${XWAYLAND_DISPLAY_NUM:-1}" "/tmp/.X${XWAYLAND_DISPLAY_NUM:-1}-lock" 2>/dev/null || true
+
+rm -f "$PID_FILE"
+
+# 桌面会话启动失败时 s6 会立刻重启，失败原因会被日志瞬间刷掉。
+# 留一段冷却时间，便于在 docker logs 里看清第一现场。
+echo "[svc-de/finish] cooling down ${DE_RESTART_DELAY:-5}s before s6 restarts svc-de..."
+sleep "${DE_RESTART_DELAY:-5}"
+exit 0

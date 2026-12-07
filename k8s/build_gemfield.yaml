@@ -23,8 +23,6 @@ spec:
       value: gemfield
     - name: TORCHPOD_PASSWORD
       value: gemfield
-    - name: TORCHPOD_MODE
-      value: VNCRDP
     - name: PACKAGE_TYPE
       value: conda
     - name: DESIRED_CUDA

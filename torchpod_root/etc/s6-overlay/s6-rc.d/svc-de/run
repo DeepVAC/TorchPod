@@ -1,0 +1,85 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# svc-de：桌面会话编排入口。
+#
+# 对应 3bb(webtop) 的 svc-de，但同时支持两条协议分支。
+# s6-rc 依赖图保证本服务是最后启动的（依赖 init-services + svc-nginx +
+# svc-selkies + svc-xorg），所以这里不需要旧版那套 s6-svwait 手工排序。
+#
+# === Wayland 分支（默认）===
+#   等 pixelflux 的 wayland-1 socket → 跑 /defaults/startwm_wayland.sh
+#   该脚本内：kwin_wayland 嵌套在 wayland-1 上提供 wayland-0 + XWayland :1，
+#   再依次拉起 pipewire/wireplumber/kcminit/kded6/plasmashell 等 KDE 组件。
+#   音频由 svc-pipewire 系列独立服务提供，脚本内不再重复启动。
+#
+# === X11 分支（PROTOCOL=x11）===
+#   等 Xvfb/Xorg 的 X socket → 跑 /defaults/startwm_x11.sh
+#   该脚本内：dbus-launch + startplasma-x11，行为与旧版 kde-web 一致。
+
+set -eu
+set -o pipefail
+
+wayland="$(cat /run/s6/container_environment/TORCHPOD_WAYLAND 2>/dev/null || echo false)"
+
+cd "$HOME"
+
+# 启动脚本必须存在。缺文件时 s6 会无限重启 svc-de，日志里只有
+# "No desktop processes found to terminate"，很难定位。这里提前失败并给出明确原因。
+DE_SCRIPT="/defaults/startwm_wayland.sh"
+if [[ "${wayland}" != "true" ]]; then
+    DE_SCRIPT="/defaults/startwm_x11.sh"
+fi
+if [ ! -r "${DE_SCRIPT}" ]; then
+    echo "[svc-de] FATAL: ${DE_SCRIPT} is missing or unreadable."
+    echo "[svc-de]        /defaults 应当是 /etc/defaults 的软链（见 Dockerfile）。"
+    ls -ld /defaults /etc/defaults 2>&1 | sed 's/^/[svc-de]        /'
+    exit 1
+fi
+
+if [[ "${wayland}" == "true" ]]; then
+    # ---- Wayland：等 pixelflux 合成器的 socket ----
+    SOCKET_PATH="${XDG_RUNTIME_DIR}/${SELKIES_CAPTURE_WAYLAND_DISPLAY:-wayland-1}"
+    echo "[svc-de] Wayland mode: waiting for capture compositor socket at ${SOCKET_PATH}..."
+    for _ in $(seq 1 "${DE_SOCKET_TIMEOUT:-120}"); do
+        [ -S "${SOCKET_PATH}" ] && break
+        sleep 0.5
+    done
+    if [ ! -S "${SOCKET_PATH}" ]; then
+        echo "[svc-de] ERROR: ${SOCKET_PATH} did not appear within ${DE_SOCKET_TIMEOUT:-120}s."
+        exit 1
+    fi
+    echo "[svc-de] ${SOCKET_PATH} found, launching KDE Wayland session"
+
+    exec s6-setuidgid "$TORCHPOD_USER" /bin/bash /defaults/startwm_wayland.sh &
+    PID=$!
+    echo "$PID" > /de-pid
+    wait "$PID"
+    exit 1
+fi
+
+# ---- X11：等 X server ----
+# web 桌面恒定开启，所以这里总是拉起常驻桌面会话（Xvfb 由 svc-xorg 提供）；
+# xrdp 侧的会话由 xrdp-sesman 按需另起 Xorg，两者 display 号不冲突。
+export WEB_DISPLAY="${WEB_DISPLAY:-:11}"
+# DISPLAY 不在镜像 ENV 里（ENV 是按 Wayland 会话准备的），而 startwm_x11.sh
+# 依赖它连接 X server。必须在这里显式导出，否则脚本会以
+# "$DISPLAY is not set" 直接退出，svc-de 陷入重启循环。
+export DISPLAY="${WEB_DISPLAY}"
+
+echo "[svc-de] X11 mode: waiting for X server on ${WEB_DISPLAY}..."
+x_socket="/tmp/.X11-unix/X${WEB_DISPLAY#:}"
+for _ in $(seq 1 "${DE_SOCKET_TIMEOUT:-120}"); do
+    [ -S "${x_socket}" ] && break
+    sleep 0.5
+done
+if [ ! -S "${x_socket}" ]; then
+    echo "[svc-de] ERROR: X socket ${x_socket} did not appear within ${DE_SOCKET_TIMEOUT:-120}s."
+    exit 1
+fi
+echo "[svc-de] ${x_socket} found, launching KDE X11 session"
+
+exec s6-setuidgid "$TORCHPOD_USER" /bin/bash /defaults/startwm_x11.sh &
+PID=$!
+echo "$PID" > /de-pid
+wait "$PID"
+exit 1

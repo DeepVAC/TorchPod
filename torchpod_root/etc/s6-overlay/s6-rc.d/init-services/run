@@ -1,0 +1,56 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init 终点：标记初始化完成，放行所有 svc-* longrun。
+#
+# 对应 3bb(webtop) 的 init-services（它是个空 up 文件，纯依赖图节点）。
+# 这里额外做一件 3bb 没有的事：把协议分支的最终决定写进 container_environment，
+# 让 svc-* 脚本不必各自重复解析 PROTOCOL。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+# 归一化协议，供下游 svc-* 直接读
+protocol="${PROTOCOL:-wayland}"; protocol="${protocol,,}"
+
+printf '%s' "${protocol}" > /run/s6/container_environment/TORCHPOD_PROTOCOL
+
+# 各分支开关：true / false，下游用 [[ "${X}" == "true" ]] 判断
+if [[ "${protocol}" == "wayland" ]]; then
+    printf 'true'  > /run/s6/container_environment/TORCHPOD_WAYLAND
+    printf 'false' > /run/s6/container_environment/TORCHPOD_X11
+else
+    printf 'false' > /run/s6/container_environment/TORCHPOD_WAYLAND
+    printf 'true'  > /run/s6/container_environment/TORCHPOD_X11
+fi
+
+# ---- 图形界面访问方式：容器只要启动就同时提供 web + rdp ----
+# 早期版本用 TORCHPOD_MODE（web / rdp / rdp,web）选择访问方式，但纯 rdp 模式下
+# svc-selkies 被跳过 → pixelflux 不启动 → wayland-1 不存在 → KWin 无处嵌套，
+# 整条桌面链直接断掉（实测 bf 容器：3389 完全不监听）。web 与 rdp 并不是
+# 可选项而是同一条链的两端，因此该参数已移除，两条通道恒定开启。
+printf 'true' > /run/s6/container_environment/TORCHPOD_WEB
+printf 'true' > /run/s6/container_environment/TORCHPOD_RDP
+
+echo "GEMFIELD: init done."
+echo "GEMFIELD:   protocol      = ${protocol}"
+echo "GEMFIELD:   web desktop   = true (always on)"
+echo "GEMFIELD:   rdp           = true (always on, 3389)"
+echo "GEMFIELD:   capture       = $( [[ "${protocol}" == "wayland" ]] && echo 'wayland-1 (pixelflux) + wayland-0 (KWin)' || echo "X11 ${WEB_DISPLAY}" )"
+
+# ---- 桌面会话身份：写进 container_environment 供下游继承 ----
+# xdg-desktop-portal 不是 s6 服务，而是由 session dbus-daemon 按 D-Bus 激活拉起的，
+# 它的环境 = svc-sessionbus 的环境。缺 XDG_CURRENT_DESKTOP=KDE 时 portal 会 fallback
+# 到 GTK 后端，KWin 的 screencast（zkde_screencast / PipeWire 抓屏）就用不上，
+# 表现为 kRDP 连上后拿不到视频流、屏幕共享失败。
+# svc-sessionbus 依赖 init-services，所以这里写入一定早于 dbus-daemon 启动。
+printf 'KDE'      > /run/s6/container_environment/XDG_CURRENT_DESKTOP
+printf 'KDE'      > /run/s6/container_environment/XDG_SESSION_DESKTOP
+printf 'plasma-'  > /run/s6/container_environment/XDG_MENU_PREFIX
+if [[ "${protocol}" == "wayland" ]]; then
+    printf 'wayland' > /run/s6/container_environment/XDG_SESSION_TYPE
+else
+    printf 'x11'     > /run/s6/container_environment/XDG_SESSION_TYPE
+fi
+echo "GEMFIELD:   session type  = $(cat /run/s6/container_environment/XDG_SESSION_TYPE) (XDG_CURRENT_DESKTOP=KDE for portal)"

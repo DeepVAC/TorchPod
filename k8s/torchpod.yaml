@@ -10,7 +10,7 @@ spec:
   nodeName: ai03
   containers:
   - name: mlab-torchpod 
-    image: gemfield/torchpod:1.0
+    image: gemfield/torchpod:2.0
     imagePullPolicy: IfNotPresent 
     workingDir: /home/gemfield 
     env:
@@ -22,10 +22,9 @@ spec:
       value: gemfield
     - name: TORCHPOD_PASSWORD
       value: gemfieldisacivilnetmaintainer
-    - name: TORCHPOD_MODE
-      value: WEB
+    # 图形协议：wayland（默认，双合成器嵌套）或 x11（xrdp + Xvfb）
     - name: PROTOCOL
-      value: x11
+      value: wayland
     - name: MLAB_DNS
       value: "192.168.0.114   ai1.gemfield.org"
     resources:
@@ -33,6 +32,15 @@ spec:
         memory: "6Gi"
       limits:
         memory: "24Gi" 
+    # selkies 的虚拟输入设备 + KDE 的 inotify watch 在默认 1024 下会耗尽 fd，
+    # 表现为 dbus-daemon 报 "Cannot initialize inotify: Too many open files"
+    securityContext:
+      privileged: false
+    # 注意：PROTOCOL=wayland 时 kRDP 依赖 KWin 的 OpenGL 合成，必须让容器拿到
+    # DRM render node（等价于 docker run --device /dev/dri）。
+    # K8s 下需由节点提供 GPU 资源并在 resources.limits 声明（如 amd.com/gpu 或
+    # intel.com/gpu，由集群的 device plugin 决定），或改用 PROTOCOL=x11 走 xrdp。
+    # 缺少它时 krdp 客户端会认证成功、caps 协商正常，但 20ms 内必然断开。
     ports:
     - name: http
       containerPort: 3000

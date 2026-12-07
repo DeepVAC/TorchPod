@@ -1,0 +1,72 @@
+#!/bin/bash
+[ -r /etc/s6-overlay/lib/torchpod-env.sh ] && . /etc/s6-overlay/lib/torchpod-env.sh
+# TorchPod init 第二步：系统级目录、dbus、sshd 运行时目录、fd 上限。
+#
+# 由原 /etc/cont-init.d/01-init.sh 迁移而来。
+# 关键新增：抬高 nofile 上限——selkies 的 pixelflux 合成器会为每个虚拟输入设备
+# （4 个 gamepad + 4 个 event + 若干 wayland socket）各占一个 fd，加上 KDE 会话的
+# inotify watch，1024 的默认值会让 dbus-daemon 报 "Cannot initialize inotify:
+# Too many open files"、wireplumber 的 logind 模块加载失败。
+
+set -eu
+set -o pipefail
+
+export HOME="$TORCHPOD_HOME"
+
+# /usr/bin/kwin_wayland 带文件能力 cap_sys_nice=ep（用于提升合成器线程调度优先级）。
+# 容器若未授予 CAP_SYS_NICE，exec 会被内核直接拒绝（Operation not permitted，
+# 连 root 也不行），KWin 起不来会导致整个桌面会话崩掉。这里自适应处理：
+# 容器给了该 capability 就保留文件能力（可享受调度优先级），没给就摘掉，
+# 让 KWin 以普通调度策略运行——这样不加 --cap-add 也能跑。
+if ! /usr/bin/kwin_wayland --version >/dev/null 2>&1; then
+    echo "GEMFIELD: container lacks CAP_SYS_NICE, strip file capability from kwin_wayland"
+    setcap -r /usr/bin/kwin_wayland
+fi
+
+# dbus，或 dbus-daemon: Failed to start message bus: Failed to bind socket "/run/dbus/system_bus_socket"
+mkdir -p /var/run/dbus
+chown messagebus:messagebus /var/run/dbus
+dbus-uuidgen --ensure
+
+# 或 Missing privilege separation directory: /run/sshd
+mkdir -p /run/sshd
+
+# rosetta 会先建 $HOME/.cache，这里补齐并修正属主
+if [ ! -d "$HOME/.cache" ]; then
+    s6-setuidgid "$TORCHPOD_USER" mkdir -p "$HOME/.cache"
+else
+    chown "$TORCHPOD_USER:$TORCHPOD_USER" "$HOME/.cache"
+fi
+
+# X server 锁文件残留会让 Xorg/Xvfb 起不来
+rm -f /tmp/.X0-lock
+
+# ---- 屏蔽蓝牙 D-Bus 激活入口 ----
+# 容器里没有蓝牙硬件（/dev/rfkill 都不存在），但镜像里装了 bluez：
+#   kded6 的 bluezqt 模块会请求 org.bluez.obex → dbus 拉起 obexd
+#   → obexd 请求 org.gnome.evolution.dataserver.Sources5（该二进制未安装）
+#   → 激活失败 → obexd 退出 → kded6 再次请求 → 无限循环。
+# 实测未屏蔽时日志每秒刷几十条、obexd 的 pid 不断递增，白耗 CPU 与内存；
+# 屏蔽后 60s 内日志新增 0 行，kded6 拿到明确失败即停止重试。
+# 两处都删：session 侧的 obex 是循环源头，system 侧的 bluetoothd 会报
+# "Launch helper exited with unknown return code 1"。
+# 保留 bluez 二进制与 kded 模块本身，需要时删掉这段即可恢复。
+rm -f /usr/share/dbus-1/services/org.bluez.obex.service \
+      /usr/share/dbus-1/system-services/org.bluez.service
+echo "GEMFIELD: bluetooth D-Bus activation disabled (no BT hardware in container)."
+
+# X11 socket 目录：Wayland 分支的 XWayland 与 x11 分支的 Xvfb/Xorg 都要用
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+# 抬高 fd 上限（三重保险，缺一不可）：
+#   1. Dockerfile ENV 里的 S6_RLIMIT_NOFILE_SOFT/HARD —— 让 s6-supervise 拉起 longrun 时生效；
+#   2. 这里写进 container_environment —— 兼容没有该 ENV 的旧镜像；
+#   3. lib/torchpod-env.sh 里的 `ulimit -n` —— 保证每个 svc-*/init-* 进程自己一定抬到。
+# 直接在本 oneshot 里 ulimit 只影响本进程，所以不能只靠它。
+if [[ -w /run/s6/container_environment ]]; then
+    printf '65536' > /run/s6/container_environment/S6_RLIMIT_NOFILE_SOFT
+    printf '65536' > /run/s6/container_environment/S6_RLIMIT_NOFILE_HARD
+fi
+
+echo "NOTE: system init succeeded."
